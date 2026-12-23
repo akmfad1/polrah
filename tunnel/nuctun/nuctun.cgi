@@ -537,33 +537,61 @@ function devs() {
 // history of the finished LAN connections with their final volume (nuctun-hist.sh daemon writes TMP/hist.log): one
 // Tehran day (day = days back, 0 = today), optionally one device (src). Top destinations by base domain, devices and
 // exits by volume, the last 300 flows. Exit 'b:<modem>' = Iran direct (paths key 'bypass' + modem), else an xray tag.
+const hist_out = (o) => index(o, 'b:') == 0 ? { out: 'bypass', modem: substr(o, 2) } : { out: OUT(o) };
 function hist() {
 	let back = query.day ?? '0', src = query.src ?? '';
 	if (!match(back, /^[0-9]{1,2}$/) || (src != '' && !match(src, /^[0-9.]{7,15}$/))) fail('bad day or src');
 	back = int(back);
 	let today = int((now() + 12600) / 86400), day = today - back;
-	let ex = (o) => index(o, 'b:') == 0 ? { out: 'bypass', modem: substr(o, 2) } : { out: OUT(o) };
 	let r = { ok: true, today, day, first: 0, running: shok(`kill -0 "$(cat ${TMP}/hist.pid)"`), days: [], hosts: [], devs: [], outs: [], rows: [], macs: {} };
 	for (let ln in split(sh(`cat ${TMP}/hist.log.1 ${TMP}/hist.log 2>/dev/null | awk -v day=${day} -v src=${src} -f ${ETC}/nuctun-histq.awk`), '\n')) {
 		let f = split(ln, ' '), k = f[0];
 		if (k == 'Y') push(r.days, { day: +f[1], bytes: +f[2], n: +f[3] });
 		else if (k == 'F') r.first = +f[1];
 		else if (k == 'H') push(r.hosts, { host: f[1], up: +f[2], down: +f[3], n: +f[4], devs: +f[5],
-			outs: map(split(f[6] ?? '', ','), (x) => { let p = split(x, '='); return { ...ex(p[0]), bytes: +p[1] }; }) });
+			outs: map(split(f[6] ?? '', ','), (x) => { let p = split(x, '='); return { ...hist_out(p[0]), bytes: +p[1] }; }) });
 		else if (k == 'V') push(r.devs, { ip: f[1], up: +f[2], down: +f[3], n: +f[4] });
 		else if (k == 'M') r.macs[f[1]] = f[2];
-		else if (k == 'X') push(r.outs, { ...ex(f[1]), up: +f[2], down: +f[3], n: +f[4] });
-		else if (k == 'R' && length(f) >= 11) push(r.rows, { t: +f[1], dur: +f[2], p: f[3], src: f[4], dst: f[5], port: +f[6], up: +f[7], down: +f[8], ...ex(f[9]), host: f[10] == '-' ? null : f[10], mac: f[11] && f[11] != '-' ? f[11] : null });
+		else if (k == 'X') push(r.outs, { ...hist_out(f[1]), up: +f[2], down: +f[3], n: +f[4] });
+		else if (k == 'R' && length(f) >= 11) push(r.rows, { t: +f[1], dur: +f[2], p: f[3], src: f[4], dst: f[5], port: +f[6], up: +f[7], down: +f[8], ...hist_out(f[9]), host: f[10] == '-' ? null : f[10], mac: f[11] && f[11] != '-' ? f[11] : null });
 	}
 	let vol = (a, b) => (b.up + b.down) - (a.up + a.down);
 	r.hosts = slice(sort(r.hosts, vol), 0, 400); sort(r.devs, vol); sort(r.outs, vol); sort(r.days, (a, b) => b.day - a.day);
 	if (back == 0) r.macs = { ...arp(), ...r.macs };   // MACs logged with the lines; today also the live ARP for older lines
 	reply('200 OK', r);
 }
-A.paths = () => {   // real connections from the xray access log: recent lines and a summary by exit (live=1: conntrack, devs=1: rate per device, hist=1: finished connections)
+// names one device asked for in the last secs seconds (domain finder of the panel): its DNS queries (q) and its finished
+// connections (n, bytes, exits; a bare IP when no name is known). old: seen in the 10 minutes before that too, so most
+// likely background traffic. The panel adds the open connections (live=1).
+function find() {
+	let src = query.src ?? '', secs = query.secs ?? '';
+	if (!match(src, /^[0-9.]{7,15}$/) || !match(secs, /^[0-9]{1,4}$/) || +secs < 1) fail('src = a device address, secs = 1..9999');
+	let t = now(), from = t - int(secs), H = {}, day = (x) => trim(sh(`date -d @${x} +%m%d%H%M%S`));
+	let at = (h) => (H[h] ??= { host: h, q: 0, n: 0, bytes: 0, old: false, outs: [] });
+	// dnsmasq writes no year: a stamp after now is from last year
+	for (let ln in split(sh(`awk -v src=${src} -v a=${day(from - 600)} -v b=${day(from)} -v e=${day(t + 60)} '
+		function k(x) { return x > e + 0 ? x - 1300000000 : x + 0 }
+		BEGIN { a = k(a + 0); b = k(b + 0) }
+		$5 ~ /^query\\[(A|AAAA|HTTPS)\\]$/ && $8 == src { split($3, c, ":")
+			x = k((index("JanFebMarAprMayJunJulAugSepOctNovDec", $1) + 2) / 3 * 100000000 + $2 * 1000000 + c[1] * 10000 + c[2] * 100 + c[3])
+			if (x >= b) n[$6]++; else if (x >= a) o[$6] = 1 }
+		END { for (h in n) print h, n[h], (h in o) + 0 }' ${TMP}/dns.log`), '\n')) {
+		let f = split(ln, ' ');
+		if (length(f) == 3) { let h = at(lc(f[0])); h.q += int(f[1]); h.old = h.old || f[2] == '1'; }
+	}
+	for (let ln in split(sh(`tail -n 30000 ${TMP}/hist.log | awk -v src=${src} -v a=${from - 600} -v b=${from} '
+		$4 == src && $1 >= a { h = $10 == "-" ? $5 : $10; if ($1 < b) o[h] = 1; else { k = h " " $9; n[k]++; v[k] += $7 + $8 } }
+		END { for (k in n) { split(k, c, " "); print k, n[k], v[k], (c[1] in o) + 0 } }'`), '\n')) {
+		let f = split(ln, ' ');
+		if (length(f) == 5) { let h = at(lc(f[0])); h.n += int(f[2]); h.bytes += +f[3]; h.old = h.old || f[4] == '1'; push(h.outs, hist_out(f[1])); }
+	}
+	reply('200 OK', { ok: true, t, secs: int(secs), hosts: filter(values(H), (h) => index(h.host, '.') > 0 && !match(h.host, /\.(arpa|local|lan)$/)) });
+}
+A.paths = () => {   // real connections from the xray access log: recent lines and a summary by exit (live=1: conntrack, devs=1: rate per device, hist=1: finished connections, find=1: names one device asked for)
 	if (query.live == '1') return conns();
 	if (query.devs == '1') return devs();
 	if (query.hist == '1') return hist();
+	if (query.find == '1') return find();
 	let n = max(10, min(2000, int(query.n ?? 200)));
 	let src = query.src, qq = lc(query.q ?? '');
 	if (src && !match(src, /^[0-9.]{7,15}$/)) fail('bad src');

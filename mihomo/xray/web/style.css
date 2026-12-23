@@ -476,3 +476,13 @@ dialog.wide-dlg { width: min(760px, calc(100vw - 24px)); }
 .hc-kpi b { font-size: var(--fs-lg); font-variant-numeric: tabular-nums; }
 .hc-kpi small { font-size: var(--fs-xs); color: var(--mut); }
 @media (max-width: 600px) { .hc-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+/* direct socks ports of the router: rows, on purpose not shaped like the tunnel cards */
+.dports { padding: 4px 18px; }
+.dport { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; padding: 12px 0; } .dport + .dport { border-top: 1px solid var(--line); }
+.dport .dic { color: var(--mut); display: inline-flex; } .dport .dic svg { width: 22px; height: 22px; } .dport.down .dic { color: var(--bad); }
+.dport .what { flex: 1 1 260px; min-width: 0; } .dport .addr { display: grid; justify-items: start; min-width: 150px; } .dport .addr .num { font-weight: 600; }
+.dport .spd { display: flex; align-items: center; gap: 12px; min-width: 150px; } .dport .spd .rt { display: grid; min-width: 76px; }
+#ver { color: var(--mut); } #ver.new { color: var(--acc); font-weight: 600; } .side-foot { flex-wrap: wrap; }
+/* domain finder */
+.pick.fdl { max-height: 60vh; } .pick .fd { flex-wrap: wrap; padding: 8px 12px; } .pick .fd .nm { display: grid; justify-items: start; gap: 2px; min-width: 200px; direction: rtl; }
+.pick .fd .nm > * { overflow-wrap: anywhere; } .pick .fd .tags { display: flex; flex-wrap: wrap; gap: 4px; }

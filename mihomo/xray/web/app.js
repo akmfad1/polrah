@@ -333,10 +333,11 @@ function renderDash(b) {
       h('div', { class: 'meter' }, h('i', { style: 'width:' + pct + '%' + (pct < 30 ? ';background:var(--bad)' : '') })));
   }));
   const tuns = S.tunnels && S.tunnels.filter((t) => !t.off);   // out of service: only in the tunnels tab
-  const grid = h('div', { class: 'grid' }, !tuns ? h('div', { class: 'empty' }, 'در حال خواندن…') : [...byUse(tuns).map(tunnelCard), ...proxyCards()]);
+  const grid = h('div', { class: 'grid' }, !tuns ? h('div', { class: 'empty' }, 'در حال خواندن…') : byUse(tuns).map(tunnelCard));
   const ev = h('div', { class: 'card ev' }, S.events.length ? tunEvents().slice(0, 5).map((e) => evRow(e)) : h('div', { class: 'mut' }, NO_TUN_EV));
   b.replaceChildren(...[leadBanner(), vis('modems') && lines, vis('map') && netMap(),
     vis('tunnels') && h('div', { class: 'sec' }, h('h2', {}, 'تونل‌ها', tunnelsSummary(tuns)), grid),
+    vis('tunnels') && directSec(),
     vis('events') && h('div', { class: 'sec' }, h('h2', {}, 'آخرین رویدادهای تونل', h('span', { class: 'spacer' }), btn('همه رویدادها', () => switchTab('events'), 'sm ghost')), ev),
     vis('health') && healthSec()].filter(Boolean));
 }
@@ -1112,21 +1113,22 @@ function tunnelCard(t) {
       h('span', { class: 'spacer' }), moreBtn(k)));
 }
 
-// the two direct socks ports of the router (nuctun-gen.uc both-in / one-in): no node, foreign sites too; cards beside the tunnels
-function proxyCards() {
-  const r = S.router; if (!r || !r.proxies) return [];
+// the two direct socks ports of the router (nuctun-gen.uc both-in / one-in): not tunnels (no node, no exit abroad), so they have
+// their own section with one line each
+function directSec() {
+  const r = S.router; if (!r || !(r.proxies || []).length) return null;
   const up = (l) => { const m = (r.modems || []).find((x) => IFL[x.id] === l); return !m || m.state === 'up'; };
-  return r.proxies.map((p) => {
-    const both = p.line === 'both', one = p.port === 2108, ok = both ? LINES.some(up) : up(p.line), k = 'p:' + p.port;
-    return h('div', { class: 'card tun' + (ok ? '' : ' down') },
-      h('div', { class: 'hd' }, h('b', {}, one ? 'مستقیم تک‌مودم' : 'مستقیم تجمیعی'), h('span', { class: 'spacer' }), chip(ok ? 'بدون گره' : 'مودم قطع است', ok ? 'acc' : 'bad')),
-      h('div', { class: 'hd' }, h('div', { class: 'node' }, ((S.status || {}).router || '') + ':' + p.port), h('span', { class: 'spacer' }), h('span', { class: 'mut small' }, 'SOCKS5')),
-      h('div', { class: 'hd small' }, rates(p.down, p.up), h('span', { class: 'spacer' }), h('span', { class: 'mut' }, (p.conns || 0) + ' اتصال')),
-      openBox.has(k) ? h('div', { class: 'more mut small' }, (one ? 'برای یک برنامه که باید فقط از یک مودم برود؛ با قطع آن مودم، این پورت هم قطع می‌شود.' : 'برای دانلود چنداتصالی (مثل IDM)؛ هر اتصال روی یکی از مودم‌ها می‌رود.')
-        + ' بی نام کاربری و رمز. سایت خارجی با IP ایران دیده می‌شود؛ سایت فیلترشده از اینجا باز نمی‌شود.') : null,
-      h('div', { class: 'acts' }, one ? seg(routerLines(), p.line, async (l) => { if (!await rAct('set_proxy_line?line=' + l, {}, 'مودم پورت ' + p.port + ': ' + LN[l])) render(); })
-        : h('span', { class: 'mut small' }, LINES.map((l) => LN[l] + (up(l) ? ' وصل' : ' قطع')).join(' · ')), h('span', { class: 'spacer' }), moreBtn(k)));
-  });
+  return h('div', { class: 'sec' }, h('h2', {}, 'پورت‌های مستقیم روتر', h('span', { class: 'mut small' }, 'بی تونل و بی گره · سایت خارجی با IP ایران دیده می‌شود')),
+    h('div', { class: 'card dports' }, r.proxies.map((p) => {
+      const one = p.port === 2108, ok = p.line === 'both' ? LINES.some(up) : up(p.line);
+      return h('div', { class: 'dport' + (ok ? '' : ' down') }, h('span', { class: 'dic' }, icon('modem')),
+        h('div', { class: 'what' }, h('b', {}, one ? 'مستقیم تک‌مودم' : 'مستقیم تجمیعی'),
+          h('div', { class: 'mut small' }, one ? 'برای برنامه‌ای که باید فقط از یک مودم برود؛ با قطع آن مودم این پورت هم قطع می‌شود.' : 'برای دانلود چنداتصالی (مثل IDM)؛ هر اتصال روی یکی از مودم‌ها می‌رود.')),
+        h('div', { class: 'addr' }, num(((S.status || {}).router || '') + ':' + p.port), h('span', { class: 'mut small' }, 'SOCKS5 بی رمز')),
+        h('div', { class: 'spd small' }, rates(p.down, p.up), h('span', { class: 'mut' }, (p.conns || 0) + ' اتصال')),
+        one ? seg(routerLines(), p.line, async (l) => { if (!await rAct('set_proxy_line?line=' + l, {}, 'مودم پورت ' + p.port + ': ' + LN[l])) render(); })
+          : h('span', { class: 'mut small' }, LINES.map((l) => LN[l] + (up(l) ? ' وصل' : ' قطع')).join(' · ')));
+    })));
 }
 
 // close the open TCP connections of a tunnel (POST /tunnel/kill): they connect again through the router's current
@@ -1548,7 +1550,7 @@ function renderTunnels(b) {
     off.length ? h('div', { class: 'card mt3' }, h('div', { class: 'hd2' }, h('b', {}, 'خارج از سرویس'), h('span', { class: 'mut' }, off.length + ' تونل'), h('span', { class: 'spacer' }), moreBtn('off', 'نمایش', 'بستن')),
       openBox.has('off') ? h('div', { class: 'offs' }, off.map((t) => h('div', {}, h('span', {}, tunName(t)), h('span', { class: 'cc' }, t.id), h('span', { class: 'spacer' }),
         ibtn('play', 'به سرویس برگردان', () => setOff(t, false)), ibtn('edit', 'ویرایش', () => editTunnel(t)), del(t)))) : null) : '',
-    noRouter() ? '' : h('div', { class: 'sec' }, h('h2', {}, 'پورت‌های مستقیم روتر'), h('div', { class: 'grid' }, proxyCards())),
+    directSec() || '',
     h('div', { class: 'mut small mt2' }, 'هر تونل یک پورت socks روی ' + (S.status && S.status.lan ? S.status.lan.ip : 'سرور تونل') + ' است که روتر (nuctun) ترافیک را به آن می‌فرستد. تونل تازه خودکار به روتر معرفی می‌شود و در «مسیریابی» انتخاب‌شدنی است.'));
 }
 
@@ -2013,7 +2015,7 @@ function rulesFlow(lists) {
       h('span', { class: 'way', 'aria-hidden': 'true' }), h('b', { class: 'dst' }, 'تونل پیش‌فرض · ' + ccName((S.router || {}).tunnel || ''))));
   find();
   return h('div', { class: 'sec' }, h('h2', {}, 'قانون‌های مسیریابی', h('span', { class: 'spacer' }),
-      btn('همگام‌سازی تونل‌ها', async () => { const j = await rAct('v2_sync', {}, 'همگام شد'); if (j && j.restarted) toast('xray روتر دوباره راه افتاد'); }, 'sm ghost'), btn('قانون تازه', () => editList(null), 'sm pri')),
+      btn('همگام‌سازی تونل‌ها', async () => { const j = await rAct('v2_sync', {}, 'همگام شد'); if (j && j.restarted) toast('xray روتر دوباره راه افتاد'); }, 'sm ghost'), btn('یافتن دامنه‌ها', () => { S.pv = 'find'; switchTab('paths'); }, 'sm'), btn('قانون تازه', () => editList(null), 'sm pri')),
     h('div', { class: 'row' }, seg(Object.entries(RKIND).filter(([k]) => k === 'all' || cnt(k)).map(([k, t]) => [k, t + ' ' + cnt(k)]), kind, (v) => { S.rkind = v; render(); }), h('span', { class: 'spacer' }),
       h('input', { type: 'search', placeholder: 'جست‌وجو در نام و ورودی‌ها', 'aria-label': 'جست‌وجو در قانون‌ها', value: S.rq || '', oninput: (e) => { S.rq = e.target.value; find(); } })),
     h('div', { class: 'card' }, ol));
@@ -2144,18 +2146,18 @@ async function toggleList(l) {   // off: the rule stays in the file but is not a
   await rAct('list_save', { ...l, off: !l.off }, l.off ? 'فعال شد' : 'خاموش شد');
 }
 async function moveList(l, to) { if (l.off || await ask('ترتیب عوض شود؟ ' + RESTART_WARN)) await rAct('list_move?name=' + l.name + '&to=' + to, {}, 'جابه‌جا شد'); }
-function editList(l) {
+function editList(l, add) {   // add: {name, entries} of the domain finder: put into the new rule, or under the entries of l
   dialog(l ? 'ویرایش قانون «' + l.name + '»' : 'قانون تازه', (f, close) => {
-    const name = h('input', { type: 'text', class: 'ltr', value: l ? l.name : '', disabled: !!l, placeholder: 'a-z 0-9 _' });
+    const name = h('input', { type: 'text', class: 'ltr', value: l ? l.name : (add && add.name) || '', disabled: !!l, placeholder: 'a-z 0-9 _' });
     const dest = h('select', {}, [...new Set([...destOptions(), ...(l ? [l.dest] : [])])].map((d) => h('option', { value: d, selected: l ? d === l.dest : d === 'tunnel' }, destName(d))));
-    const ent = h('textarea', { style: 'min-height:180px' }); ent.value = l ? l.entries.join('\n') : '';
+    const ent = h('textarea', { style: 'min-height:180px' }); ent.value = [...new Set([...(l ? l.entries : []), ...(add ? add.entries : [])])].join('\n');
     const net = h('select', {}, [['', 'همه'], ['tcp', 'tcp'], ['udp', 'udp'], ['tcp,udp', 'tcp,udp']].map(([k, t]) => h('option', { value: k, selected: l ? (l.network || '') === k : !k }, t)));
     const port = h('input', { type: 'text', class: 'ltr', value: l && l.port ? l.port : '', placeholder: '443 یا 80,443 یا 1000-2000' });
     f.append(h('div', { class: 'grid2' }, h('label', { class: 'field' }, h('span', {}, 'نام'), name), h('label', { class: 'field' }, h('span', {}, 'مقصد'), dest)),
       h('label', { class: 'field' }, h('span', {}, 'ورودی‌ها، هر خط یکی: domain:example.com ، full:a.b.com ، geosite:ir ، geoip:ir ، 1.2.3.0/24'), ent),
       h('div', { class: 'grid2' }, h('label', { class: 'field' }, h('span', {}, 'شبکه'), net), h('label', { class: 'field' }, h('span', {}, 'پورت'), port)),
       h('div', { class: 'mut' }, '«' + LN.both + ' (تجمیع)» برای دانلود چنداتصالی (مثل IDM): سایت با IP ایرانی مستقیم و سایت خارجی از تونل تجمیع می‌رود. از حجم همه مودم‌ها می‌خورد؛ سایتی که لینک را به IP قفل کند ممکن است خطا بدهد. دامنه را با domain: یا full: بنویسید، نه geosite:.'),
-      h('div', { class: 'mut' }, 'بی نوشتن دامنه: کارت «مستقیم تجمیعی» در زبانه تونل‌ها را ببینید (همیشه مستقیم، خارجی هم).'),
+      h('div', { class: 'mut' }, 'بی نوشتن دامنه: «مستقیم تجمیعی» را در بخش «پورت‌های مستقیم روتر» ببینید (همیشه مستقیم، خارجی هم).'),
       h('div', { class: 'mut' }, l && l.off ? 'این قانون خاموش است: پس از ذخیره هم خاموش می‌ماند و چیزی قطع نمی‌شود.' : RESTART_WARN),
       h('div', { class: 'dlg-foot' }, btn('ذخیره', async () => {
         const body = { off: !!(l && l.off), name: l ? l.name : name.value.trim(), dest: dest.value, entries: ent.value.split(/\n+/).map((x) => x.trim()).filter(Boolean), network: net.value, port: port.value.trim() };
@@ -2471,7 +2473,7 @@ function pathsCard() {
     opts.map(([v, t]) => h('option', { value: v, selected: f[k] === v }, t)));
   const uniq = (fn) => [...new Set(((C || {}).rows || []).map(fn))].sort();
   return h('div', { class: 'sec card' }, h('h2', {}, 'مسیرهای واقعی اتصال‌ها', h('span', { class: 'spacer' }),
-      seg([['live', 'اتصال‌های اکنون'], ['hist', 'تاریخچه'], ['log', 'گزارش xray']], view, (v) => { S.pv = v; if (v === 'live' && !S.conns) loadConns(); if (v === 'hist' && !S.hist) loadHist(); render(); })),
+      seg([['live', 'اتصال‌های اکنون'], ['hist', 'تاریخچه'], ['find', 'یافتن دامنه‌ها'], ['log', 'گزارش xray']], view, (v) => { S.pv = v; if (v === 'live' && !S.conns) loadConns(); if (v === 'hist' && !S.hist) loadHist(); render(); })),
     live ? [
       h('div', { class: 'mut' }, 'همه اتصال‌های باز و تازه‌بسته‌شده دستگاه‌ها از جدول conntrack روتر، با ترافیکی که اصلاً به xray نمی‌رسد (ایران مستقیم). خروجی اتصال‌های تونل از گزارش xray و نام مقصد از گزارش DNS روتر یا نامی که دستگاه هنگام اتصال فرستاده (SNI) خوانده می‌شود.'),
       h('div', { class: 'row' },
@@ -2489,7 +2491,79 @@ function pathsCard() {
         C && C.at ? h('span', { class: 'mut small' }, new Date(C.at).toLocaleTimeString(FA)) : null),
       h('div', { id: 'pbody' }, connBody()),
       h('div', { class: 'mut small' }, 'حجم هر اتصال از آخرین صفر شدن شمارنده‌های conntrack است (nlbwmon هر حدود یک دقیقه صفرشان می‌کند؛ حجم کامل اتصال‌های بسته‌شده در «تاریخچه» است). برای اتصال‌های تونل، میان دستگاه و روتر. روی دستگاه، دامنه یا خروجی بزنید تا فهرست فیلتر شود. کنار IPهای بی‌نام، شبکه صاحب IP آمده است (جدول iptoasn.com، هر دو هفته تازه می‌شود) و جست‌وجو آن را هم می‌گردد، مثلاً «تلگرام».')]
-      : view === 'hist' ? pathsHist() : pathsLog());
+      : view === 'hist' ? pathsHist() : view === 'find' ? pathsFind() : pathsLog());
+}
+// ---------- domain finder: the domains of a program (recorded on the router: paths?find=1) or of a web site (v2ray-api
+// /sitefind), ticked in a list and put into a rule ----------
+// names shared by many sites: the whole domain in a rule would catch other sites too, so each host name stays on its own
+const SHARED = /(^|\.)(googleapis\.com|gstatic\.com|google\.com|googleusercontent\.com|cloudfront\.net|amazonaws\.com|on\.aws|azureedge\.net|azurefd\.net|windows\.net|azure\.com|microsoft\.com|apple\.com|icloud\.com|akamaized\.net|akamaihd\.net|akamaiedge\.net|fastly\.net|cloudflare\.com|workers\.dev|pages\.dev|vercel\.app|netlify\.app|github\.io|jsdelivr\.net|unpkg\.com)$/;
+const HELPERS = /(^|\.)(google-analytics\.com|googletagmanager\.com|doubleclick\.net|googlesyndication\.com|googleadservices\.com|facebook\.net|hotjar\.com|clarity\.ms|sentry\.io|segment\.(io|com)|stripe\.com|hcaptcha\.com|recaptcha\.net|vercel-insights\.com|vercel-scripts\.com|typekit\.net|fontawesome\.com)$/;
+function ruleOf(host) {   // the first rule whose own domain or IP entries hold this name (geosite and ranges are not looked into)
+  return ((S.rlists || {}).lists || []).find((l) => !l.off && !l.port && l.entries.some((e) => {
+    const [, k, v] = /^(domain|full):(.+)$/.exec(e) || [null, '', e]; return v === host || (k === 'domain' && host.endsWith('.' + v)); }));
+}
+function findGroups(hosts, site) {   // one line per rule entry, with the lines that belong to the site or program ticked
+  const G = {}, word = site ? baseDom(site).split('.')[0] : '';
+  for (const x of hosts) {
+    const ip = /^[0-9.]+$/.test(x.host), key = ip || SHARED.test(x.host) ? x.host : baseDom(x.host);
+    const g = G[key] = G[key] || { key, ip, entry: ip ? key : (SHARED.test(x.host) ? 'full:' : 'domain:') + key, hosts: [], n: 0, bytes: 0, old: true, src: new Set(), outs: {} };
+    g.hosts.push(x.host); g.n += (x.q || 0) + (x.n || 0); g.bytes += x.bytes || 0; g.old = g.old && !!x.old;
+    for (const s of x.src || []) g.src.add(s);
+    for (const o of x.outs || []) g.outs[connOut(o)] = exitCls(o.out);
+  }
+  return Object.values(G).map((g) => {
+    const rule = ruleOf(g.key), help = SHARED.test(g.key) || HELPERS.test(g.key);
+    return { ...g, rule, help, on: !rule && !help && !g.ip && (site ? g.key.split('.')[0].includes(word) : !g.old) };
+  }).sort((a, b) => b.on - a.on || a.old - b.old || b.bytes - a.bytes || b.n - a.n || a.key.localeCompare(b.key));
+}
+async function findApp(secs) {
+  const F = S.fd;
+  try {
+    const [r, live] = await Promise.all([api('/router/paths?find=1&src=' + F.dev + '&secs=' + Math.min(9999, Math.max(1, Math.round(secs)))), api('/router/paths?live=1')]);
+    const H = Object.fromEntries(r.hosts.map((x) => [x.host, x]));
+    for (const c of live.rows) {   // still open: not in the history yet; an open connection without a DNS query in this time is an older one
+      if (c.src !== F.dev) continue;
+      const k = (c.host || c.dst).toLowerCase(), x = H[k] = H[k] || { host: k, q: 0, n: 0, bytes: 0, old: true, outs: [] };
+      x.n++; x.bytes += c.up + c.down; x.outs.push(c);
+    }
+    F.res = findGroups(Object.values(H)); F.at = null; F.name = '';
+    loadOwners(F.res.filter((g) => g.ip).map((g) => g.key));
+  } catch (e) { toast(e.message, true); }
+  render();
+}
+function pathsFind() {
+  const F = S.fd = S.fd || { by: 'app', dev: '', site: '', at: null, res: null, name: '' };
+  if (!S.rlists) refreshRouter().then(() => rerender(['paths']));
+  if (!S.conns && !S.connsErr) { S.connsErr = '…'; loadConns(); }
+  const devs = [...new Set([...Object.keys(S.macs || {}), ...Object.keys(S.devNames || {}).filter((k) => !k.includes(':'))])].filter(isLan).sort((a, b) => a.split('.')[3] - b.split('.')[3]);
+  if (!F.dev) F.dev = devs[0] || '';
+  const byApp = F.by === 'app', rec = F.at != null, on = (F.res || []).filter((g) => g.on), SRC = { page: 'صفحه', code: 'کد', policy: 'فهرست مجاز سایت' };
+  const pickDev = h('select', { 'aria-label': 'دستگاه', disabled: rec, onchange: (e) => { F.dev = e.target.value; } }, devs.map((d) => h('option', { value: d, selected: d === F.dev }, devLabel(d))));
+  const search = async () => {
+    const r = await act('/sitefind', { site: F.site, via: coreVia }); if (!r) return;
+    F.res = findGroups(r.hosts, r.site); F.name = baseDom(r.site).split('.')[0].replace(/[^a-z0-9]/g, '_').slice(0, 24); render();
+  };
+  const row = (g) => h('label', { class: 'fd' }, h('input', { type: 'checkbox', checked: g.on, onchange: (e) => { g.on = e.target.checked; render(); } }),
+    h('span', { class: 'nm' }, h('b', { class: 'ltr' }, g.key), g.ip ? ownTag(g.key) : null,
+      g.hosts.length > 1 || g.hosts[0] !== g.key ? h('span', { class: 'mut small ltr', title: g.hosts.join('\n') }, g.hosts.slice(0, 4).join('  ') + (g.hosts.length > 4 ? '  +' + (g.hosts.length - 4) : '')) : null),
+    h('span', { class: 'tags' }, g.rule ? chip('در قانون ' + g.rule.name, 'acc') : null, g.help ? chip('مشترک با سایت‌های دیگر', 'warn') : null, byApp && g.old ? chip('پیش از ضبط هم بود') : null,
+      [...g.src].map((s) => chip('از ' + SRC[s])), Object.entries(g.outs).map(([t, c]) => chip(t, c))),
+    byApp ? num(fmtSz(g.bytes), 'mut') : null);
+  const add = () => ({ name: F.name, entries: on.map((g) => g.entry) });
+  return [
+    h('div', { class: 'row' }, seg([['app', 'از روی یک برنامه'], ['site', 'از روی آدرس سایت']], F.by, (v) => { F.by = v; F.res = F.at = null; render(); })),
+    h('div', { class: 'mut' }, byApp ? 'دستگاه را انتخاب کنید و «شروع ضبط» را بزنید؛ بعد برنامه یا سایت را روی همان دستگاه باز کنید، وارد شوید و کمی با آن کار کنید. با «پایان ضبط» همه دامنه‌هایی که دستگاه در این مدت خواسته فهرست می‌شود. برنامه‌های دیگر دستگاه را ببندید تا فهرست تمیزتر باشد.'
+      : 'سرور تونل صفحه سایت، کدها و فهرست سرورهای مجاز آن را می‌خواند. دامنه‌هایی که فقط پس از ورود به حساب یا در برنامه موبایل به کار می‌روند این‌جا دیده نمی‌شوند؛ برای آن‌ها «از روی یک برنامه» را به کار ببرید.'),
+    byApp ? h('div', { class: 'row' }, pickDev,
+        rec ? [btn('پایان ضبط و نمایش دامنه‌ها', () => findApp((Date.now() - F.at) / 1000 + 6), 'pri'), btn('لغو', () => { F.at = null; render(); }, 'ghost'), chip('ضبط از ساعت ' + new Date(F.at).toLocaleTimeString(FA), 'bad')]
+          : [btn('شروع ضبط', () => { F.at = Date.now(); F.res = null; render(); }, 'pri', { disabled: !F.dev }), btn('۵ دقیقه گذشته', () => findApp(300), '', { disabled: !F.dev })])
+      : h('div', { class: 'row' }, h('input', { type: 'text', class: 'ltr', placeholder: 'example.com', value: F.site, 'aria-label': 'آدرس سایت', oninput: (e) => { F.site = e.target.value; }, onkeydown: (e) => { if (e.key === 'Enter') e.target.closest('.row').querySelector('.btn').click(); } }), viaSelect(), btn('پیدا کن', search, 'pri')),
+    !F.res ? null : !F.res.length ? h('div', { class: 'empty' }, 'دامنه‌ای دیده نشد. اگر برنامه از پیش باز بود، آن را کامل ببندید و دوباره ضبط کنید.') : [
+      h('div', { class: 'pick fdl' }, F.res.map(row)),
+      h('div', { class: 'row' }, btn('قانون تازه با ' + on.length + ' مورد', () => editList(null, add()), 'pri', { disabled: !on.length }),
+        h('select', { 'aria-label': 'افزودن به قانون موجود', disabled: !on.length, onchange: (e) => { const l = S.rlists.lists.find((x) => x.name === e.target.value); e.target.value = ''; if (l) editList(l, add()); } },
+          h('option', { value: '' }, 'افزودن به قانون…'), ((S.rlists || {}).lists || []).map((l) => h('option', { value: l.name }, l.name))),
+        h('span', { class: 'mut small' }, 'پیش از ذخیره، فهرست و مقصد را می‌بینید و می‌توانید عوض کنید.'))]];
 }
 // history of finished connections with their final volume (router daemon nuctun-hist, paths?hist=1): one Tehran day,
 // optionally one device; top destinations (base domain) / devices / exits by volume, or the last 300 connections
@@ -2840,14 +2914,18 @@ const verCmp = (a, b) => { const x = a.replace(/^v/, '').split('.').map(Number),
   for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d; } return 0; };
 let corePre = false, coreVia = null, corePick = null;
 try { corePre = localStorage.getItem('v2p_core_pre') === '1'; } catch (e) {}
+function viaSelect(last) {   // download path of the tunnel server (GitHub, a web site): one choice for the whole panel
+  const tuns = S.tunnels || [];
+  if (!coreVia) coreVia = last || ((tuns.find((t) => !t.off && LINES.some((l) => t.alive[l])) || {}).id) || 'direct';
+  return h('select', { 'aria-label': 'مسیر دریافت', onchange: (e) => { coreVia = e.target.value; } },
+    h('option', { value: 'direct', selected: coreVia === 'direct' }, 'مستقیم (بی تونل)'),
+    tuns.filter((t) => !t.off || t.id === coreVia).map((t) => h('option', { value: t.id, selected: coreVia === t.id }, 'از راه تونل ' + tunName(t))));
+}
 function coreCard() {
   const c = S.core, j = S.job, busy = !!(j && j.running), card = (...k) => h('div', { class: 'sec card' }, h('h2', {}, 'هسته xray'), k);
   if (!c) return card(h('div', { class: 'mut' }, 'در حال خواندن…'));
-  const tuns = S.tunnels || [], ck = c.check;
-  if (!coreVia) coreVia = (ck && ck.via) || ((tuns.find((t) => LINES.some((l) => t.alive[l])) || {}).id) || 'direct';
-  const via = h('select', { onchange: (e) => { coreVia = e.target.value; } },
-    h('option', { value: 'direct', selected: coreVia === 'direct' }, 'مستقیم (بی تونل)'),
-    tuns.map((t) => h('option', { value: t.id, selected: coreVia === t.id }, 'از راه تونل ' + tunName(t))));
+  const ck = c.check;
+  const via = viaSelect(ck && ck.via);
   const rel = ck ? ck.releases.filter((r) => corePre || !r.pre) : [], top = rel[0];
   const newer = top && c.current && verCmp(top.tag, c.current) > 0;
   const want = rel.some((r) => r.tag === corePick) ? corePick : top && top.tag;   // the version picked here stays through a refresh
@@ -3042,6 +3120,29 @@ function renderTop() {
   if (S.job && S.job.running) top.append(chip('به‌روزرسانی در جریان است', 'warn'));
 }
 const icon = (ic) => sv('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true', class: 'ic' }, sv('path', { d: ICONS[ic] }));
+// ---------- version of PolRah: shown in the side bar; a click compares it with the public repository ----------
+const REPO = 'https://github.com/akmfad1/polrah';
+async function refreshVer() { try { S.ver = await api('/update'); } catch (e) { return; } drawVer(); }
+function drawVer() {
+  const v = S.ver; if (!v) return;
+  const b = $('#ver'); b.hidden = false; b.classList.toggle('new', v.newer);
+  b.textContent = 'نسخه ' + v.version + (v.newer ? ' · نسخه ' + v.check.latest + ' آمده' : ''); b.title = 'بررسی نسخه تازه';
+}
+function verDlg() {
+  dialog('نسخه پُل‌راه', (f, close) => {
+    const box = h('div', {});
+    const draw = () => {
+      const v = S.ver || {}, c = v.check, cmd = 'curl -fsSL https://raw.githubusercontent.com/akmfad1/polrah/main/get.sh | bash';
+      box.replaceChildren(h('div', { class: 'kv' }, 'نسخه نصب‌شده', num(v.version || '—'), 'نسخه مخزن', c ? num(c.latest || 'بی شماره') : h('span', { class: 'mut' }, 'هنوز بررسی نشده'),
+          ...(c ? ['آخرین بررسی', h('span', {}, fmtEvT(c.t))] : [])),
+        h('p', { class: v.newer ? 'warn' : c ? 'ok' : 'mut' }, v.newer ? 'نسخه تازه‌ای آمده است.' : !c ? 'برای دیدن آخرین نسخه «بررسی کن» را بزنید.' : c.latest ? 'نسخه تازه‌تری در مخزن نیست.' : 'مخزن هنوز شماره نسخه ندارد؛ یعنی از نسخه نصب‌شده قدیمی‌تر است.'),
+        ...(v.newer ? [h('div', { class: 'mut' }, 'برای نصب، این دستور را روی سرور تونل با کاربر root اجرا کنید. تنظیم‌ها، تونل‌ها و رمز می‌مانند. به‌روزرسانی روتر در راهنمای مخزن است.'), h('pre', { class: 'ltr' }, cmd)] : []));
+    };
+    draw();
+    f.append(box, h('div', { class: 'dlg-foot' }, btn('بررسی کن', async () => { const r = await act('/update/check', { via: coreVia }); if (r) { S.ver = r; drawVer(); draw(); } }, 'pri'),
+      viaSelect(), h('a', { class: 'btn', href: REPO, target: '_blank', rel: 'noopener' }, 'صفحه مخزن'), btn('بستن', close, 'ghost')));
+  });
+}
 const THEMES = { '': 'خودکار', light: 'روشن', dark: 'تیره' };
 // A redraw replaces the controls: the keyboard focus goes back to the same one (tag, row or card, label without its numbers).
 const focusKey = (e) => [e.tagName, ((e.closest('tr, .card') || e).querySelector('b, .name') || {}).textContent, (e.getAttribute('aria-label') || e.title || e.textContent).replace(/[\d.%—]+/g, '')].join('|');
@@ -3075,6 +3176,7 @@ function draw() {
   const th = document.documentElement.dataset.theme || '';
   const thIc = th === 'light' ? 'sun' : th === 'dark' ? 'moon' : 'theme', thTip = 'تم: ' + THEMES[th] + ' (کلیک برای تغییر)';
   $('#more').replaceChildren(...TABS.filter((t) => !t[4]).map(link),
+    h('button', { type: 'button', onclick: verDlg }, icon('refresh'), h('span', {}, 'نسخه ' + ((S.ver || {}).version || ''))),
     h('button', { type: 'button', onclick: logout }, icon('logout'), h('span', {}, 'خروج')));
   const thBtn = $('#theme');
   thBtn.replaceChildren(icon(thIc)); thBtn.title = thTip; thBtn.setAttribute('aria-label', thTip);
@@ -3132,7 +3234,7 @@ async function refreshRevents() {   // events tab: router events only
 }
 async function refreshDevNames() { try { const j = await api('/devnames'); S.devNames = j.names || {}; S.devAuto = j.auto || {}; } catch (e) {} }
 async function refreshAll() {   // after login / on load: everything the tabs share, then what the open tab needs
-  const fns = [refreshStatus, refreshDevNames, refreshTunnels, refreshSubs, refreshNodes, refreshRouter, refreshHealth, refreshTraffic, refreshStats, pollJob], t = Date.now();
+  const fns = [refreshStatus, refreshDevNames, refreshTunnels, refreshSubs, refreshNodes, refreshRouter, refreshHealth, refreshTraffic, refreshStats, refreshVer, pollJob], t = Date.now();
   fns.forEach((f) => liveLast.set(f, t));
   await fns.shift()();   // the status first: it says which parts are hidden
   if (S.status && S.status.setup && S.step == null) { const first = S.status.setup === 'pass'; if (first) passCard(S.pw); setupGo(first ? 0 : 1); }
@@ -3145,6 +3247,7 @@ for (const [id] of TABS) { panes[id] = h('section', { class: 'pane', id: 'p-' + 
 async function logout() { try { await api('/logout', {}); } catch (e) {} showLogin(); }
 function cycleTheme() { const c = document.documentElement.dataset.theme; setTheme(c === 'dark' ? 'light' : c === 'light' ? '' : 'dark'); render(); }
 $('#logout').addEventListener('click', logout);
+$('#ver').addEventListener('click', verDlg);
 $('#theme').addEventListener('click', cycleTheme);
 $('#toast').addEventListener('click', () => $('#toast').classList.remove('show'));
 document.addEventListener('click', (e) => { if (!e.target.closest('#more')) $('#side').classList.remove('more'); });   // a tap outside closes «بیشتر»

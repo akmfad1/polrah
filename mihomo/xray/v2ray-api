@@ -8,15 +8,17 @@ POST /prefer?line=<line id>   the watcher moves every tunnel at once; the xray c
 Every request needs "Authorization: Bearer <token in /etc/mihomo/panel.token>" (router CGI) or the cookie of a panel login.
 Web panel: GET /app/ (static, no login needed to load it), POST /login {user:"admin",pass} -> cookie, and the panel API
 (/lines, /lines/save|confirm, /routerlink, /setup/done, /subscriptions, /sub/add|edit|delete|via, /nodes, /node/add|edit|rename|delete|test, /tunnel/kill, /job, /job/start, /tcping/force, /core, /core/check,
-/srvtest, /srvtest/save|delete: path of every modem to the servers of the user's list);
+/srvtest, /srvtest/save|delete: path of every modem to the servers of the user's list,
+/update, /update/check: a newer version in the public repository, /sitefind: domains a web site uses);
 see the section below.
 Password: POST /passwd {old,new} from a logged-in panel, or `v2ray-api --setpass [password]`. Logins of the listeners are never returned."""
 import base64, contextlib, hashlib, hmac, json, os, re, secrets, socket, sqlite3, struct, subprocess, sys, threading, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, quote
+from urllib.parse import urlparse, parse_qs, quote, urljoin
 
 # V2_* environment variables only for a side-by-side test copy (other dirs and ports); the service sets none
+VERSION = "1.1"   # of PolRah: raise it with every public release, /update/check looks for a higher one in the public repository
 E = os.environ.get("V2_ETC", "/etc/mihomo")
 X, S = E + "/xray", os.environ.get("V2_STATE", "/var/lib/mihomo")
 SHARE = os.environ.get("V2_SHARE", "/usr/share/nucpanel-v2ray")
@@ -1054,6 +1056,81 @@ def core_via(b):
     if v != "direct" and v not in load(E + "/ports.json", {}):
         raise ValueError("via: direct or a tunnel id")
     return v
+
+
+def via_curl(b, *args):
+    """curl through the download path b["via"] (see core_via)."""
+    via, px = core_via(b), []
+    if via != "direct":
+        a = load(E + "/listeners.json", {})[via]
+        px = ["-x", "socks5h://%s:%s@%s:%d" % (a["user"], a["pass"], BIND[0], load(E + "/ports.json", {})[via])]
+    return subprocess.run(["curl", "-sSL", "--compressed", "--connect-timeout", "8", "--max-filesize", "8000000", "--proto", "=http,https", "--proto-redir", "=http,https", *px, *args],
+                          capture_output=True, text=True, errors="replace", timeout=40)
+
+
+UPDATE_SRC = "https://raw.githubusercontent.com/akmfad1/polrah/main/mihomo/xray/v2ray-api"
+ver_key = lambda v: [int(x) for x in v.split(".")] if v else []
+
+
+def update_get():
+    """GET /update: the installed version and the last look at the public repository."""
+    c = load(S + "/update.json", None)
+    return {"ok": True, "version": VERSION, "check": c, "newer": bool(c) and ver_key(c["latest"]) > ver_key(VERSION)}
+
+
+def update_check(b):
+    """POST /update/check {via}: read VERSION of the public repository (latest "": it has no version yet)."""
+    p = via_curl(b, "-f", "-m", "25", UPDATE_SRC)
+    if p.returncode:
+        return 502, {"ok": False, "error": "GitHub did not answer: " + _curl_err(p.returncode, p.stderr)}
+    g = re.search(r'^VERSION = "(\d+(?:\.\d+)*)"', p.stdout, re.M)
+    save_json(S + "/update.json", {"t": int(time.time()), "latest": g.group(1) if g else "", "via": core_via(b)})
+    return 200, update_get()
+
+
+SITE_RE = re.compile(r"^(?:https?://)?((?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+)(/[!-~]{0,500})?$", re.I)
+SITE_HOST = r"((?:[a-z0-9_-]+\.)+[a-z][a-z0-9-]{1,23})"
+SITE_NOISE = ("w3.org", "schema.org", "ogp.me", "react.dev", "reactjs.org", "nextjs.org", "example.com", "example.org", "mozilla.org", "github.com",
+              "invalid", "local", "localhost", "test", "internal")   # names in comments, licences and error texts, not servers of the site
+SITE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+
+
+def site_find(b):
+    """POST /sitefind {site, via}: host names a web site uses, read from its page, its scripts and its content security policy.
+    What a program or a login asks for later is not in there: for that the panel records the names of a device."""
+    m = SITE_RE.match(str(b.get("site", "")).strip())
+    if not m:
+        return 400, {"ok": False, "error": "site: a name like example.com"}
+    site, found = m.group(1).lower(), {}
+
+    def scan(rx, text, src):
+        for x in re.findall(rx, text, re.I):
+            x = x.lower()
+            if x == site or not any(x == n or x.endswith("." + n) for n in SITE_NOISE):
+                found.setdefault(x, set()).add(src)
+    p = via_curl(b, "-A", SITE_UA, "-m", "20", "-D", "-", "-w", "\n%{url_effective}", "https://" + site + (m.group(2) or "/"))
+    if p.returncode:
+        return 502, {"ok": False, "error": "the site did not answer: " + _curl_err(p.returncode, p.stderr)}
+    page, _, base = p.stdout.rpartition("\n")
+    csp = r"content-security-policy(?:-report-only)?:[^\n]*"
+    for line in re.findall(csp, page, re.I):
+        scan(SITE_HOST, line, "policy")
+    page = re.sub(csp, "", page, flags=re.I)
+    found.setdefault(site, set()).add("page")
+    scan(r"""(?:(?:https?|wss?):|["'(=])\\?/\\?/""" + SITE_HOST, page, "page")
+    js = dict.fromkeys(urljoin(base, x.replace("&amp;", "&")) for x in re.findall(r"""<(?:script|link)\b[^>]*?(?:src|href)=["']([^"']+\.js[^"']*)""", page, re.I))
+
+    js = list(js)[:120]
+
+    def scripts(urls):   # one curl for several files: they share a connection
+        try:
+            return via_curl(b, "-g", "-A", SITE_UA, "-m", "12", *urls).stdout
+        except subprocess.TimeoutExpired as e:   # what has arrived is still good
+            return (e.stdout or b"").decode(errors="replace")
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for text in ex.map(scripts, [js[i::8] for i in range(min(8, len(js)))]):
+            scan(r"(?:https?|wss?):\\?/\\?/" + SITE_HOST, text, "code")
+    return 200, {"ok": True, "site": site, "scripts": len(js), "hosts": [{"host": x, "src": sorted(s)} for x, s in sorted(found.items())]}
 
 
 def job_start(b):
@@ -2355,7 +2432,7 @@ class H(BaseHTTPRequestHandler):
         if not self.authed():
             return
         routes = {"/status": status, "/tcping": tcping, "/subs": subs, "/subscriptions": subscriptions, "/nodes": nodes, "/job": job_status,
-                  "/tunnels": tunnels, "/core": core, "/health": health, "/lines": lines_get, "/devnames": devnames_get}
+                  "/tunnels": tunnels, "/core": core, "/health": health, "/lines": lines_get, "/devnames": devnames_get, "/update": update_get}
         if path.startswith("/router/") and path[8:] in ROUTER_GET:
             if not qs_ok(u.query):
                 return self.reply(400, {"ok": False, "error": "bad query"})
@@ -2442,6 +2519,10 @@ class H(BaseHTTPRequestHandler):
                 code, r = job_start(b)
             elif path == "/core/check":
                 code, r = core_check(b)
+            elif path == "/update/check":
+                code, r = update_check(b)
+            elif path == "/sitefind":
+                code, r = site_find(b)
             elif path == "/srvtest":
                 code, r = srv_test(b)
             elif path in ("/srvtest/save", "/srvtest/delete"):
