@@ -1,0 +1,39 @@
+{
+ "tunnel": "",
+ "lines": {
+  "line1": "@UPLINK@"
+ },
+ "countries": {},
+ "dns": {
+  "tunnel": "tcp://1.1.1.1:53",
+  "direct": "78.157.42.100:53"
+ },
+ "lists": [
+  {
+   "name": "ads",
+   "dest": "block",
+   "off": true,
+   "entries": [
+    "geosite:category-ads-ir",
+    "geosite:ads"
+   ]
+  },
+  {
+   "name": "iran_direct",
+   "dest": "direct",
+   "entries": [
+    "geosite:ir",
+    "domain:ir",
+    "geoip:ir",
+    "geoip:private"
+   ]
+  },
+  {
+   "name": "quic",
+   "dest": "block",
+   "network": "udp",
+   "port": "443",
+   "entries": []
+  }
+ ]
+}

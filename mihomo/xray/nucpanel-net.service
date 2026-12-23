@@ -1,0 +1,14 @@
+[Unit]
+Description=PolRah: addresses of the lines that the panel manages (net.json, dhcp or static)
+# after the network setup of the system: a DHCP client of its own on the same card would release the address again (ifupdown2 is not part of network-online)
+After=network-online.target networking.service
+Wants=network-online.target
+Before=nucpanel-v2ray.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/share/nucpanel-v2ray/netcfg.py up
+
+[Install]
+WantedBy=multi-user.target

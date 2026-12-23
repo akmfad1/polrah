@@ -1,0 +1,409 @@
+#!/bin/bash
+# PolRah tunnel server: refresh subscriptions, measure the real exit country of every node on
+# every line, rebuild the xray config with one balancer per country and apply it if it changed: live through the xray
+# API (live(): connections and observatory results stay), a restart only when another part of the config changed.
+# Secrets stay in /etc/mihomo (600), never printed.
+#   v2ray-update            full run (timer)
+#   v2ray-update --subs     refresh only the quota/expiry info of the subscriptions ($S/sub.<name>.json), nothing else
+#   v2ray-update --fetch    fetch the subscriptions and manual nodes into nodes.json only (no probe, no xray change)
+#   v2ray-update --quick    fetch, probe only nodes never probed (a node or subscription just added), build (~5 s + probe)
+#   v2ray-update --quick <name>   the same, but fetch only that subscription (the other lists stay as they are)
+#   v2ray-update --quick Manual   no subscription is fetched: only the hand-added nodes (a manual node added, changed, renamed)
+#   v2ray-update --build   rebuild the config from the last results only (no fetch, no probe)
+#   v2ray-update --lines    the lines changed (net.json): new AmneziaWG ports per line, then --build
+#   v2ray-update --prefer <line>   choose the preferred line (the others are fallbacks, in their order), then rebuild
+#   Lines (modems), LAN and DNS: $E/net.json, see netcfg.py.
+#   Subscriptions are fetched over the path in $E/subs.via: <line> (default: the first) | <tunnel id> (chosen in the panel).
+#   Tunnels: $E/tunnels.json (written by v2ray-api), see build(). V2_WAIT=<s> waits for a running update instead of skipping.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+E=${V2_ETC:-/etc/mihomo}      # secrets: subs.env, listeners.json, ports.json
+X=$E/xray                     # generated config (V2_ETC/V2_STATE/V2_TEST: a test copy, no restart)
+S=${V2_STATE:-/var/lib/mihomo} # state: nodes.json, exits.json
+T=${V2_SHARE:-/usr/share/nucpanel-v2ray}   # links2xray.pl
+XRAY=/usr/local/bin/xray
+NET=$(python3 $T/netcfg.py show)
+LAN_IP=$(jq -r .lan.ip <<< "$NET")
+LINES_ON=$(jq -c '[.lines[] | select(.enabled) | {id, n, dev}]' <<< "$NET")   # in the order of priority
+NS=$(jq -r '[.[].n] | sort | join(" ")' <<< "$LINES_ON")
+line_dev() { jq -r --arg id "$1" '.[] | select(.id == $id) | .dev' <<< "$LINES_ON"; }
+primary() {   # n of the preferred line: chosen with --prefer, stored in $E/prefer; the first line when that one is gone or off
+	jq --arg id "$(cat $E/prefer 2>/dev/null || true)" '[(.[] | select(.id == $id)), .[0]][0].n' <<< "$LINES_ON"
+}
+PRIMARY=${PRIMARY:-$(primary)}
+OTHER_COST=${OTHER_COST:-1000} # leastLoad cost of the other line; leastLoad ranks by cost x RTT deviation, so a large
+                              # value makes the other line a fallback only (used when no primary node is alive)
+PROBE_URL=https://www.cloudflare.com/cdn-cgi/trace
+# LAN nodes (a socks proxy on another machine of the LAN): dialed over the LAN card only, never a member of a country
+# tunnel by their exit country (only by name in members.nodes), and they create no country tunnel
+LAN_RE=$(jq -r .lan.re <<< "$NET")
+LAN_DEV=$(jq -r .lan.dev <<< "$NET")
+WEB_PORTS=80,443,8080,8443     # web_only tunnels: only tcp to these ports goes to their own nodes (some proxies refuse the rest)
+mkdir -p $X $S
+log() { echo "$(date '+%F %T') $*"; }
+
+subs_list() {   # "name<TAB>url" of every enabled subscription: /etc/mihomo/subs.json (web panel), else the old subs.env
+	if [ -s $E/subs.json ]; then
+		jq -r '.[] | select(.enabled != false) | [.name, .url] | @tsv' $E/subs.json
+	else
+		. $E/subs.env; printf 'Free	%s
+VIP	%s
+' "$FREE_URL" "$VIP_URL"
+	fi
+}
+
+sub_via() {   # path of the subscription fetches: VIA = curl options of the modem, or SUB_PROXY = socks port of the tunnel
+	local t d; t=$(cat $E/subs.via 2>/dev/null || true); t=${t:-$(jq -r '.[0].id' <<< "$LINES_ON")}
+	VIA=() SUB_PROXY=
+	d=$(line_dev "$t")
+	case "$d" in
+		?*) VIA=(--interface "$d") ;;
+		*) SUB_PROXY=$(jq -r --arg t "$t" --arg lan $LAN_IP --slurpfile a $E/listeners.json \
+			'.[$t] as $p | $a[0][$t] as $l | if $p and $l then "socks5h://\($l.user):\($l.pass)@\($lan):\($p)" else empty end' $E/ports.json)
+			[ -n "$SUB_PROXY" ] || { log "fetch path $t: no such tunnel"; exit 1; } ;;
+	esac
+	log "fetch path: $t"
+}
+
+sub_get() {   # $1 = name, $2 = url; body to stdout. The proxy goes through the environment: no password on the command line
+	ALL_PROXY=$SUB_PROXY curl -4 -fsS -m 30 "${VIA[@]}" -A "v2rayN/9.99" -D $S/hdr.$1.new "$2"
+}
+
+sub_headers() {   # subscription-userinfo (quota, expiry) and profile-title headers into $S/sub.<name>.new;
+	# the info pseudo-nodes of the body win when they exist
+	local h=$S/hdr.$1.new
+	[ -s $h ] && [ -s $S/sub.$1.new ] || return 0
+	local ui pt; ui=$(tr -d "\r" < $h | sed -n "s/^[Ss]ubscription-[Uu]serinfo: *//p" | tail -1); pt=$(tr -d "\r" < $h | sed -n "s/^[Pp]rofile-[Tt]itle: *//p" | tail -1)
+	jq --arg ui "$ui" --arg pt "$pt" '
+		([$ui | scan("([a-z]+) *= *([0-9]+)") | {(.[0]): (.[1] | tonumber)}] | add // {}) as $u
+		| if (.remaining // "") == "" and ($u.total // 0) > 0
+		  then .remaining = (((($u.total - ($u.upload // 0) - ($u.download // 0)) / 1073741824 * 100 | round) / 100 | tostring) + " GB") else . end
+		| if (.expire // "") == "" and ($u.expire // 0) > 0 then .expire = ($u.expire | strftime("%Y-%m-%d")) else . end
+		| if $pt != "" then .title = (if ($pt | startswith("base64:")) then ($pt[7:] | try @base64d catch "") else $pt end) else . end
+		| if .title == "" then del(.title) else . end' $S/sub.$1.new > $S/sub.$1.hdr && mv -f $S/sub.$1.hdr $S/sub.$1.new || rm -f $S/sub.$1.hdr
+}
+
+pin_insecure() {   # xray 26 rejects tlsSettings.allowInsecure (self-signed servers, fake SNI): pin the server's
+	# certificate instead (pinnedPeerCertSha256, read now; the last pin in $S/pins.json is kept if the server does not answer).
+	# A node without any pin is dropped (one bad outbound would make xray reject the whole config).
+	local f=$1 k hp sni fp n
+	[ "$(jq '[.[] | select(.streamSettings.tlsSettings.allowInsecure)] | length' $f)" -gt 0 ] || return 0
+	[ -s $S/pins.json ] || echo '{}' > $S/pins.json
+	while read -r k; do
+		hp=${k%%|*}; sni=${k#*|}
+		fp=$(echo | timeout 8 openssl s_client -connect "$hp" -servername "${sni:-${hp%:*}}" 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed "s/.*=//; s/://g" | tr A-F a-f) || fp=
+		if [ ${#fp} -eq 64 ]; then
+			jq --arg k "$k" --arg v "$fp" '.[$k] = $v' $S/pins.json > $S/pins.json.new && mv -f $S/pins.json.new $S/pins.json
+		else log "pin $k: no certificate read, last pin kept"; fi
+	done < <(jq -r '.[] | .streamSettings.tlsSettings as $t | select($t.allowInsecure)
+		| "\(.settings.address | if test(":") then "[\(.)]" else . end):\(.settings.port)|\($t.serverName // "")"' $f | sort -u)
+	n=$(jq '[.[] | select(.streamSettings.tlsSettings.allowInsecure)] | length' $f)
+	jq --slurpfile p $S/pins.json '[.[] | .streamSettings.tlsSettings as $t | if ($t.allowInsecure | not) then .
+		else ("\(.settings.address | if test(":") then "[\(.)]" else . end):\(.settings.port)|\($t.serverName // "")") as $k
+		| if $p[0][$k] then del(.streamSettings.tlsSettings.allowInsecure) | .streamSettings.tlsSettings.pinnedPeerCertSha256 = $p[0][$k]
+		  else empty end end]' $f > $f.pin && mv -f $f.pin $f
+	log "pinned $n self-signed node(s) of $(basename $f), $(jq length $f) left"
+}
+
+fetch() {   # ONLY=<name>: fetch only that subscription, keep the last lists of the others
+	local name u ok=1 keep=" Manual "
+	sub_via
+	while IFS=$'	' read -r name u <&3; do
+		keep="$keep$name "
+		[ -z "${ONLY:-}" ] || [ "$name" = "$ONLY" ] || continue
+		log "subscription $name: fetching"
+		if sub_get $name "$u" | perl $T/links2xray.pl "$name|" $S/sub.$name.new $S/links.$name.new > $S/ob.$name.new 2>/dev/null 			&& [ "$(jq length $S/ob.$name.new)" -gt 0 ]; then
+			pin_insecure $S/ob.$name.new
+			sub_headers $name
+			mv $S/ob.$name.new $S/ob.$name.json
+			mv -f $S/sub.$name.new $S/sub.$name.json   # remaining quota and expiry of this subscription (v2ray-api /subs)
+			mv -f $S/links.$name.new $S/links.$name.json   # share links (v2ray-api /node/link)
+			log "subscription $name: $(jq length $S/ob.$name.json) nodes $(jq -c . $S/sub.$name.json 2>/dev/null)"
+		else
+			rm -f $S/ob.$name.new $S/links.$name.new $S/sub.$name.new; ok=0; log "subscription $name: fetch failed, keeping the last list"
+		fi
+		rm -f $S/hdr.$name.new
+	done 3< <(subs_list)
+	# hand-added share links of the web panel ($E/manual.json) become the source "Manual"
+	if [ -s $E/manual.json ] && [ "$(jq length $E/manual.json)" -gt 0 ]; then
+		jq -r '.[].link' $E/manual.json | perl $T/links2xray.pl "Manual|" /dev/null $S/links.Manual.json > $S/ob.Manual.new 2>/dev/null 			&& pin_insecure $S/ob.Manual.new && mv $S/ob.Manual.new $S/ob.Manual.json || { rm -f $S/ob.Manual.new; log "manual nodes: conversion failed, keeping the last list"; }
+	else
+		rm -f $S/ob.Manual.json $S/links.Manual.json
+	fi
+	# lists of subscriptions that were deleted or switched off in the panel
+	local f n
+	for f in $S/ob.*.json $S/sub.*.json $S/links.*.json; do
+		[ -e "$f" ] || continue
+		[ "$keep" != " Manual " ] || break   # no subscription listed at all (unreadable subs.json?): delete nothing
+		n=${f##*/}; n=${n#ob.}; n=${n#sub.}; n=${n#links.}; n=${n%.json}
+		case "$keep" in *" $n "*) ;; *) rm -f "$f"; log "removed the list of $n (not a subscription any more)" ;; esac
+	done
+	if [ -z "$(subs_list 2>/dev/null)" ] && [ "$(jq length $E/manual.json 2>/dev/null || echo 0)" = 0 ] && ! ls $S/ob.*.json >/dev/null 2>&1; then log "no subscription and no node yet: nothing to do"; exit 0; fi
+	ls $S/ob.*.json >/dev/null 2>&1 || { log "no node list"; exit 1; }
+	jq -s 'add | map(.tag += "|")' $S/ob.*.json > $S/nodes.json   # trailing | : selectors match by prefix
+	if [ -x $T/awg-bridge ]; then python3 $T/awg-bridge sync || log "awg-bridge sync failed"; fi
+	log "nodes: $(jq length $S/nodes.json) (fetch ok=$ok)"
+}
+
+subinfo() {   # only the quota/expiry of every subscription (no node list, no probe, xray untouched)
+	local name u
+	sub_via
+	while IFS=$'	' read -r name u <&3; do
+		if sub_get $name "$u" | perl $T/links2xray.pl "$name|" $S/sub.$name.new > /dev/null 2>&1; then
+			sub_headers $name
+			mv -f $S/sub.$name.new $S/sub.$name.json; log "subscription $name: $(cat $S/sub.$name.json)"
+		else
+			rm -f $S/sub.$name.new; log "subscription $name: fetch failed"
+		fi
+		rm -f $S/hdr.$name.new
+	done 3< <(subs_list)
+}
+
+probe() {   # temporary xray, one socks port per node and line; Cloudflare trace gives ip= and loc=
+	# $1 = new: only nodes never probed (just added; a dead node is retried by the full run); other results are kept
+	local P=$S/probe.json N=$S/nodes.json old='[]' n k i port out pid jobs=()
+	[ -s $S/countries.json ] || echo '{}' > $S/countries.json
+	if [ "${1:-}" = new ]; then
+		N=$S/probe.nodes.json
+		[ -s $S/exits.json ] && old=$(cat $S/exits.json)
+		jq --slurpfile k $S/countries.json --argjson old "$old" \
+			'[.[] | select($k[0][.tag] == null and (.tag as $t | any($old[]; .tag == $t) | not))]' $S/nodes.json > $N
+		if [ "$(jq length $N)" -eq 0 ]; then rm -f $N; log "probe: no new node"; return 0; fi
+	fi
+	cfg() { jq '{log: {loglevel: "none"},
+		inbounds: [to_entries[] as $e | $lines[].n as $i
+			| select(($e.value._awg.only_line // null) == null or $e.value._awg.only_line == $i)
+			| {tag: "p\($i)_\($e.key)", listen: "127.0.0.1", port: (21000 + $i*500 + $e.key), protocol: "socks"}],
+		outbounds: ([{tag: "block", protocol: "blackhole"}] + [.[] as $o | $lines[].n as $i
+			| select(($o._awg.only_line // null) == null or $o._awg.only_line == $i)
+			| if $o._awg then ($o | del(._awg) | .tag = "e\($i)|\($o.tag)" | .settings.port = $o._awg["p\($i)"])
+			  else ($o | .tag = "e\($i)|\($o.tag)"
+			        | .streamSettings.sockopt = {interface: (if ($o.settings.address | strings // "" | test($lanre)) then $landev else ($lines[] | select(.n == $i) | .dev) end)})
+			  end]),
+		routing: {rules: [to_entries[] as $e | $lines[].n as $i
+			| select(($e.value._awg.only_line // null) == null or $e.value._awg.only_line == $i)
+			| {inboundTag: ["p\($i)_\($e.key)"], outboundTag: "e\($i)|\($e.value.tag)"}]}}' --arg lanre "$LAN_RE" --arg landev "$LAN_DEV" --argjson lines "$LINES_ON" "$1"; }
+	cfg $N > $P
+	if ! $XRAY run -test -c $P >/dev/null 2>&1; then
+		# one outbound xray refuses (e.g. plain vless on a public address) stops the whole probe xray, so no node
+		# would get an exit: test node by node and probe only the ones xray accepts
+		local bad='[]' one=$S/probe.one.json
+		n=$(jq length $N)
+		for ((k = 0; k < n; k++)); do
+			jq "[.[$k]]" $N > $one.n; cfg $one.n > $one
+			$XRAY run -test -c $one >/dev/null 2>&1 || bad=$(jq -c --argjson k $k '. + [$k]' <<< "$bad")
+		done
+		rm -f $one $one.n
+		log "probe: xray refuses $(jq length <<< "$bad") node(s): $(jq -r --argjson b "$bad" '[$b[] as $k | .[$k].tag] | join(", ")' $N)"
+		jq --argjson b "$bad" '[to_entries[] | select(.key as $k | $b | index($k) | not) | .value]' $N > $S/probe.ok.json
+		N=$S/probe.nodes.json; mv $S/probe.ok.json $N
+		cfg $N > $P
+	fi
+	$XRAY run -c $P >/dev/null 2>&1 & pid=$!
+	sleep 3
+	n=$(jq length $N)
+	: > $S/exits.tsv
+	for ((k = 0; k < n; k++)); do
+		for i in $NS; do
+			port=$((21000 + i*500 + k))
+			(
+				out=$(curl -s -m 12 -x socks5h://127.0.0.1:$port $PROBE_URL 2>/dev/null \
+					|| curl -s -m 12 -x socks5h://127.0.0.1:$port $PROBE_URL 2>/dev/null || true)
+				ip=$(echo "$out" | sed -n 's/^ip=//p'); loc=$(echo "$out" | sed -n 's/^loc=//p')
+				printf '%s\t%s\t%s\t%s\n' "$k" "$i" "$ip" "$loc" >> $S/exits.tsv
+			) &
+			jobs+=($!)
+		done
+		if (( ${#jobs[@]} >= 12 )); then wait "${jobs[@]}"; jobs=(); fi   # 12 probes at a time
+	done
+	(( ${#jobs[@]} )) && wait "${jobs[@]}"   # never a bare wait: it would wait for the probe xray too
+	kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
+	rm -f $P
+	jq -R -s --slurpfile nodes $N --argjson old "$old" --arg t "$(date -Is)" '
+		[split("\n")[] | select(length > 0) | split("\t")
+		 | {tag: $nodes[0][(.[0] | tonumber)].tag, line: (.[1] | tonumber), ip: .[2], loc: .[3], time: $t}] as $new
+		| [$old[] | select(.tag as $g | any($new[]; .tag == $g) | not)] + $new
+		| sort_by(.tag, .line)' $S/exits.tsv > $S/exits.json
+	rm -f $S/exits.tsv
+	[ "$N" = $S/nodes.json ] || rm -f $N
+	local good; good=$(jq '[.[] | select(.loc != "")] | length' $S/exits.json)
+	log "probe: $good of $(jq length $S/exits.json) node/line pairs work;" \
+		"countries $(jq -r '[.[] | select(.loc != "") | .loc] | unique | join(",")' $S/exits.json)"
+	if [ "$good" -eq 0 ]; then log "no node answered (filter/DNS/lines down?): config left as it is"; exit 0; fi
+	# Sticky country per node: a node keeps its last measured country when this run could not reach it.
+	jq --slurpfile ex $S/exits.json --argjson pri $PRIMARY '. + ($ex[0] | map(select(.loc != ""))
+		| group_by(.tag) | map(sort_by(.line != $pri) | .[0] | {key: .tag, value: {loc, ip, time}}) | from_entries)' \
+		$S/countries.json > $S/countries.new && mv $S/countries.new $S/countries.json
+}
+
+secrets() {   # a fixed port and a socks login per country, created on first sight, kept forever
+	local c
+	[ -s $E/ports.json ] || echo '{}' > $E/ports.json
+	[ -s $E/listeners.json ] || echo '{}' > $E/listeners.json
+	for c in $(jq -r --slurpfile n $S/nodes.json --arg lanre "$LAN_RE" '[$n[0][] | select(.settings.address | strings // "" | test($lanre) | not) | .tag] as $ok
+		| [to_entries[] | select(.key as $k | any($ok[]; . == $k)) | .value.loc] | unique[]' $S/countries.json); do
+		if ! jq -e --arg c "$c" 'has($c)' $E/ports.json >/dev/null; then
+			jq --arg c "$c" '. + {($c): ([7890, (to_entries | map(.value) | max // 7890)] | max + 1)}' \
+				$E/ports.json > $E/ports.new && mv $E/ports.new $E/ports.json
+		fi
+		if ! jq -e --arg c "$c" 'has($c)' $E/listeners.json >/dev/null; then
+			jq --arg c "$c" --arg p "$(head -c 18 /dev/urandom | base64 | tr -d '/+=')" \
+				'. + {($c): {user: ("np-" + ($c | ascii_downcase)), pass: $p}}' \
+				$E/listeners.json > $E/listeners.new && mv $E/listeners.new $E/listeners.json
+		fi
+	done
+	chmod 600 $E/*.json
+}
+
+live() {   # make $X/next.json live through the xray API instead of a restart; 1 = restart instead.
+	# Only inbounds, outbounds and routing may differ (tested on xray 26.11: "adrules" without -append replaces all rules
+	# and balancers, the observatory keeps its results, outbounds added later are probed in its next round). New balancers
+	# lose their "bo" pins: the v2ray-api watcher sets them again (at once when it ran this build, else within WATCH_S).
+	local a=--server=127.0.0.1:10085 c=$X/config.json n=$X/next.json k t
+	systemctl is-active -q nucpanel-v2ray.service || return 1
+	[ "$(jq -cS 'del(.inbounds, .outbounds, .routing)' $c)" = "$(jq -cS 'del(.inbounds, .outbounds, .routing)' $n)" ] || return 1
+	for k in outbounds inbounds; do   # $X/live.<k>.json: objects new or changed; .chg / .gone: tags changed / not wanted any more
+		jq --arg k $k --slurpfile c $c '{($k): [.[$k][] | select(. as $o | any($c[0][$k][]; . == $o) | not)]}' $n > $X/live.$k.json || return 1
+		jq -r --arg k $k --slurpfile n $n '.[$k][] | select(. as $o | any($n[0][$k][]; . == $o) | not) | .tag as $t
+			| if any($n[0][$k][]; .tag == $t) then "chg\t" + $t else "gone\t" + $t end' $c > $X/live.$k.rm || return 1
+	done
+	mapfile -t t < <(sed -n 's/^chg\t//p' $X/live.outbounds.rm)
+	(( ${#t[@]} == 0 )) || $XRAY api rmo $a "${t[@]}" >/dev/null || return 1
+	[ "$(jq '.outbounds | length' $X/live.outbounds.json)" -eq 0 ] || $XRAY api ado $a $X/live.outbounds.json >/dev/null || return 1
+	jq '{routing}' $n > $X/live.routing.json && $XRAY api adrules $a $X/live.routing.json >/dev/null || return 1
+	mapfile -t t < <(sed -n 's/^gone\t//p' $X/live.outbounds.rm)   # after the new routing: nothing points at them now
+	(( ${#t[@]} == 0 )) || $XRAY api rmo $a "${t[@]}" >/dev/null || return 1
+	mapfile -t t < <(cut -f2 $X/live.inbounds.rm)
+	(( ${#t[@]} == 0 )) || $XRAY api rmi $a "${t[@]}" >/dev/null || return 1
+	[ "$(jq '.inbounds | length' $X/live.inbounds.json)" -eq 0 ] || $XRAY api adi $a $X/live.inbounds.json >/dev/null || return 1
+}
+
+build() {
+	[ -s $S/nodes.json ] || { log "no node yet: nothing to build"; return 0; }   # a new server: modems and DNS are set before the first subscription
+	# the preferred line as stored now (a --prefer while a full run was probing must not be undone by that run)
+	PRIMARY=$(primary)
+	secrets
+	# xray routes its own DNS queries too: the dns-module rule keeps them off the block outbound.
+	# Observatory: 60 s, sampling 2, so a dead line is noticed in about two minutes (sampling 5 kept dead nodes "alive" for
+	# minutes). http, not https: about 3 KB instead of 14 KB per check; the node still carries it encrypted.
+	# leastLoad without maxRTT: maxRTT is checked on cost x RTT and would drop the other line entirely.
+	# Members: current nodes with a known country, on ALL lines (the observatory decides what is alive).
+	# Every country ever seen keeps its port; a country without nodes is routed to block (kill switch).
+	# Tunnels: every key of ports.json is a tunnel; $E/tunnels.json {id: {members, line,
+	# strict_line, backup, chain, manual}} changes it, a key without an entry is the country tunnel of that code.
+	# Its balancer holds its own members (then its backups' members); the choice inside it (manual node, line order,
+	# backup order) is made live by v2ray-api with "xray api bo", the balancer's own leastLoad is the fallback.
+	# off: true = out of service: no balancer (its port is blocked) and its nodes get no outbound, so the observatory does
+	# not probe them (every probed node costs tens of MB a day on each modem). An off tunnel stays built only while a
+	# tunnel in service sends its non-web traffic there (web_only). Outbounds exist only for what the balancers select.
+	local tun; tun=$(cat $E/tunnels.json 2>/dev/null || true); [ -n "$tun" ] || tun='{}'
+	jq -n --slurpfile nodes $S/nodes.json --slurpfile known $S/countries.json \
+		--slurpfile ports $E/ports.json --slurpfile acc $E/listeners.json --argjson tun "$tun" \
+		--arg lan $LAN_IP --argjson pri $PRIMARY --argjson cost $OTHER_COST --arg lanre "$LAN_RE" --arg web $WEB_PORTS \
+		--argjson lines "$LINES_ON" --argjson net "$NET" '
+	($lines | map(.n)) as $order | ($order | sort) as $ns
+	| ($lines | map({key: .id, value: .n}) | from_entries) as $nof
+	| ([$lines[] | select(.dev == $net.lan.dev) | .n] + $order | .[0]) as $lanl   # LAN nodes exist on this line only
+	| def nodup: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
+	[$nodes[0][] | {tag, src: (.tag | split("|")[0]), loc: ($known[0][.tag].loc // ""), lan: (.settings.address | strings // "" | test($lanre)), only_line: (._awg.only_line // null)}] as $all
+	| [$all[] | select(.lan) | .tag] as $lans
+	| ([$all[] | select(.only_line != null) | {key: .tag, value: .only_line}] | from_entries) as $pinline
+	| def online($x; $l): ($pinline[$x] == null or $pinline[$x] == $l) and ($l == $lanl or (any($lans[]; . == $x) | not));   # pinned AWG -> its line only
+	($ports[0] | keys) as $countries
+	| [$countries[] as $id | {line: "auto", strict_line: false, backup: [], chain: null, manual: null}
+		+ ($tun[$id] // {}) | .id = $id
+		| .members = ({countries: [$id], sources: [], nodes: [], exclude: []} + (.members // {}))
+		# line both: one node (manual) over all modems at once, a random one per connection: the exit address stays the same.
+		# When that node is gone from the subscription, an ordinary automatic tunnel
+		| .both = (.line == "both" and (.manual as $m | any($all[]; .tag == $m and (.lan | not))) and ($ns | length) > 1)
+		| .pri = ($nof[.line] // $pri)
+		| .others = ($order - [.pri])
+		| .lines = (if .strict_line and (.both | not) then [.pri] else $ns end)
+		| .chain = (if .chain then .chain + {l: ($nof[.chain.line] // $pri)} else null end)] as $T
+	| def members($t): $t.members as $m | [$all[] as $n | select(any($m.exclude[]; . == $n.tag) | not)
+		| select(any($m.nodes[]; . == $n.tag) or ($n.lan | not) and ($n.loc != "" and any($m.countries[]; . == $n.loc)
+			and (($m.sources | length) == 0 or any($m.sources[]; . == $n.src)))) | $n.tag];
+	  def own($t): if $t.chain then [members($t)[] | "c-\($t.id)|\(.)"]
+		else [members($t)[] as $x | $t.lines[] as $l | select(online($x; $l)) | "e\($l)|\($x)"] end;
+	  def bk($t): [$t.backup[] as $b | $T[] | select(.id == $b) | members(.)[] as $x | $t.lines[] as $l | select(online($x; $l))
+		| "e\($l)|\($x)"];
+	[$T[] | select(.off != true) | .id, (.web_only // empty)] as $on
+	| [$T[] | .id as $id | . + {sel: (if any($on[]; . == $id) then (if .both
+		then (.manual as $x | [own(.)[] | select(.[3:] == $x)]) else own(.) + bk(.) | nodup end) else [] end)}] as $T
+	# backups of a "both" tunnel are not in its selector (random would use them), but exist: the watcher pins one when its node is dead
+	| ([$T[] | select(.sel | length > 0) | .sel[], (select(.both) | bk(.)[]), (select(.chain) | "e\(.chain.l)|\(.chain.front)")] | nodup) as $use
+	| {
+		log: {loglevel: "warning", access: "none"},
+		api: {tag: "api", listen: "127.0.0.1:10085",
+			services: ["HandlerService", "RoutingService", "StatsService", "ObservatoryService"]},
+		metrics: {tag: "metrics", listen: "127.0.0.1:11111"},
+		stats: {},
+		policy: {system: {statsOutboundUplink: true, statsOutboundDownlink: true}},
+		inbounds: [$countries[] as $c | {tag: "in-\($c)", listen: $lan, port: $ports[0][$c], protocol: "socks",
+			settings: {auth: "password", accounts: [$acc[0][$c]], udp: true, ip: $lan}}],
+		dns: {tag: "dns-module", servers: $net.dns, queryStrategy: "UseIPv4"},
+		outbounds: ([{tag: "block", protocol: "blackhole"}, {tag: "dns-direct", protocol: "freedom"}]
+			+ [$nodes[0][] | $ns[] as $l | select("e\($l)|\(.tag)" as $t | any($use[]; . == $t))
+				| if ._awg then (._awg["p\($l)"] as $ap | del(._awg) | .tag = "e\($l)|\(.tag)" | .settings.port = $ap)
+				  else (.tag = "e\($l)|\(.tag)" | .streamSettings.sockopt = {interface: (.settings.address as $a | if $a | strings // "" | test($lanre) then $net.lan.dev else ($lines[] | select(.n == $l) | .dev) end), domainStrategy: "UseIPv4"})
+				  end]
+			# chain: the members of the tunnel dial through its front node (on the front node line)
+			+ [$T[] | select(.chain and (.sel | length > 0)) as $t | members($t)[] as $x | $nodes[0][] | select(.tag == $x)
+				| if ._awg then (._awg as $w | ([$t.chain.l, $ns[]] | map($w["p\(.)"] | values) | .[0]) as $ap | del(._awg) | .tag = "c-\($t.id)|\($x)" | .settings.port = $ap)
+				  else (.tag = "c-\($t.id)|\($x)" | .streamSettings.sockopt = {dialerProxy: "e\($t.chain.l)|\($t.chain.front)", domainStrategy: "UseIPv4"})
+				  end]),
+		# "c-" always (not only with chains): a tunnel chain on or off must not change this part (live() cannot apply it)
+		burstObservatory: {subjectSelector: ([$ns[] | "e\(.)|"] + ["c-"]),
+			pingConfig: {destination: "http://www.gstatic.com/generate_204", interval: "60s", sampling: 2, timeout: "5s"}},
+		routing: {
+			domainStrategy: "AsIs",
+			balancers: [$T[] | select(.sel | length > 0) | {tag: .id,
+				selector: .sel,
+				fallbackTag: "block",
+				strategy: (if .both then {type: "random"} else {type: "leastLoad", settings: {expected: 1,
+					costs: [.others | to_entries[] | {regexp: true, match: "^e\(.value)\\|", value: ($cost * (.key + 1))}]}} end)}],
+			# web_only: <tunnel id>: only tcp to the web ports takes this tunnel, the rest (udp, other ports, dns)
+			# takes the balancer of that other tunnel; a tunnel without nodes is block (fail closed)
+			rules: ([{inboundTag: ["dns-module"], outboundTag: "dns-direct"}]
+				+ [$T[] | {inboundTag: ["in-\(.id)"]} as $in
+				| def to($id): if any($T[]; .id == $id and (.sel | length > 0)) then {balancerTag: $id} else {outboundTag: "block"} end;
+				  if .web_only and .off != true then ($in + {network: "tcp", port: $web} + to(.id)), ($in + to(.web_only)) else $in + to(.id) end])
+		},
+		# groups of every tunnel for the v2ray-api watcher (split off below, never part of the xray config)
+		_groups: ([$T[] | {key: .id, value: {pri, lines: (if .strict_line and (.both | not) then [.pri] else [.pri] + .others end), strict: .strict_line, both, chain: (.chain != null),
+			own: members(.), backups: [.backup[] as $b | $T[] | select(.id == $b) | {id: $b, members: members(.)}]}}]
+			| from_entries)
+	}' > $X/all.json
+	jq '._groups' $X/all.json > $X/groups.next && jq 'del(._groups)' $X/all.json > $X/next.json; rm -f $X/all.json
+	if ! $XRAY run -test -c $X/next.json > $S/test.log 2>&1; then
+		log "new config rejected by xray -test (see $S/test.log); keeping the running one"; rm -f $X/next.json $X/groups.next; exit 1
+	fi
+	mv $X/groups.next $X/groups.json
+	if cmp -s $X/next.json $X/config.json; then
+		rm -f $X/next.json; log "config unchanged"
+	else
+		local how="applied live, no restart"
+		if [ -n "${V2_TEST:-}" ]; then how="test copy, not applied"; elif [ ! -e $X/config.json ]; then how="first start"; elif ! live; then how="xray restarted"; fi
+		mv $X/next.json $X/config.json; rm -f $X/live.*
+		if [ "$how" = "xray restarted" ]; then systemctl try-restart nucpanel-v2ray.service || true; fi
+		if [ "$how" = "first start" ]; then systemctl start nucpanel-v2ray.service || true; fi   # a new server: enabled, but it had no config until now
+		log "config changed ($how): $(jq -r '[.routing.balancers[] | "\(.tag)=\(.selector | length)"] | join(" ")' $X/config.json)"
+	fi
+}
+
+exec 9> ${V2_LOCK:-/run/v2ray-update.lock}
+# V2_WAIT=<s>: wait for a running update (the panel saves a change and must see it applied), else skip
+if [ -n "${V2_WAIT:-}" ]; then flock -w "$V2_WAIT" 9 || { log "another run is still active"; exit 75; }
+else flock -n 9 || { log "another run is active"; exit 0; }; fi
+case "${1:-}" in
+	--subs) subinfo ;;
+	--fetch) fetch ;;
+	--build) build ;;
+	--lines) if [ -x $T/awg-bridge ]; then python3 $T/awg-bridge sync || log "awg-bridge sync failed"; fi; build ;;
+	--quick) ONLY=${2:-}; fetch; probe new; build ;;
+	--prefer)
+		[ -n "$(line_dev "${2:-}")" ] || { echo "usage: $0 --prefer $(jq -r '[.[].id] | join("|")' <<< "$LINES_ON")" >&2; exit 2; }
+		echo "$2" > $E/prefer; build ;;
+	*) fetch; probe; build ;;
+esac

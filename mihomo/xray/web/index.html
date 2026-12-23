@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>پُل‌راه</title>
+<link rel="icon" type="image/svg+xml" href="/app/favicon.svg">
+<link rel="preload" href="Vazirmatn.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="wait">
+<div id="login">
+  <form id="loginform" class="login-card">
+    <div class="brand"><span class="logo">پ</span><div><b>پُل‌راه</b><small>مدیریت تونل‌ها</small></div></div>
+    <h2>ورود به پنل</h2>
+    <label class="field"><span>نام کاربری</span><input id="lu" name="username" type="text" class="ltr" value="admin" autocomplete="username" spellcheck="false" required></label>
+    <label class="field"><span>رمز</span>
+      <span class="pw"><input id="lp" name="password" type="password" class="ltr" autocomplete="current-password" required><button id="lshow" type="button" class="btn ghost sm">نمایش</button></span></label>
+    <div id="lerr" class="bad" role="alert"></div>
+    <button id="lgo" class="btn pri wide" type="submit">ورود</button>
+  </form>
+</div>
+<aside id="side">
+  <div class="brand"><span class="logo">پ</span><div><b>پُل‌راه</b><small>مدیریت تونل‌ها</small></div></div>
+  <nav id="nav" aria-label="بخش‌های پنل"></nav>
+  <div id="more" aria-label="بخش‌های دیگر"></div>
+  <div class="side-foot">
+    <button id="logout" class="btn ghost sm" type="button">خروج</button>
+  </div>
+</aside>
+<div id="body">
+  <header id="bar"><h1 id="title"></h1><div id="top"></div><div id="live" class="live"></div><button id="theme" class="btn ico" type="button" title="تم: خودکار" aria-label="تغییر تم"></button></header>
+  <section id="setup" aria-label="راه‌اندازی نخست"></section>
+  <main id="app"></main>
+</div>
+<div id="toast" role="status"></div>
+<dialog id="dlg"><form method="dialog" id="dlgform"></form></dialog>
+<dialog id="ask" aria-labelledby="askh"></dialog>
+<script src="qrcode.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

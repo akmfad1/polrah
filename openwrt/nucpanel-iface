@@ -1,0 +1,73 @@
+#!/bin/sh
+# Modem interfaces of the router (uci network), changed from the panel; undone after WAIT seconds without `confirm`.
+#   nucpanel-iface set NAME DEVICE dhcp | set NAME DEVICE static ADDR/PREFIX GATEWAY | delete NAME | confirm | pending
+# Never touches the LAN interface: the panel reaches the router through it.
+WAIT=90
+D=/tmp/nucpanel; K=$D/iface.keep   # copies of the files before the change; the folder exists while a change is pending
+
+die() { echo "$1" >&2; exit 1; }
+reload() { { /etc/init.d/network reload; /etc/init.d/firewall reload; } >/dev/null 2>&1; }
+wan_zone() { uci show firewall | sed -n "s/^firewall\.\(.*\)\.name='wan'$/\1/p" | head -n 1; }
+
+undo() {
+	[ -d $K ] || return 0
+	cp $K/network $K/firewall /etc/config/ && rm -rf $K
+	reload
+	logger -t nucpanel-iface "not confirmed: the last network settings are back"
+}
+
+begin() {
+	mkdir -p $D
+	mkdir $K 2>/dev/null || die "a change is still waiting for its confirmation"
+	cp /etc/config/network /etc/config/firewall $K/ || { rm -rf $K; die "cannot keep the current settings"; }
+}
+
+finish() {
+	uci commit network; uci commit firewall
+	( i=0; while [ $i -lt $WAIT ] && [ -d $K ]; do sleep 1; i=$((i + 1)); done; undo ) >/dev/null 2>&1 </dev/null &
+	reload
+	echo "$WAIT"
+}
+
+case "$1" in
+set|delete)
+	N=$2
+	case "$N" in ""|lan|loopback|globals|*[!a-z0-9_]*) die "bad interface name" ;; esac
+	T=$(uci -q get "network.$N")
+	[ -z "$T" ] || [ "$T" = interface ] || die "$N is not an interface"
+	Z=$(wan_zone); [ -n "$Z" ] || die "no wan zone in the firewall"
+	;;
+esac
+case "$1" in
+set)
+	DEV=$3
+	case "$DEV" in ""|lo|br-lan|*[!A-Za-z0-9_.@-]*) die "bad device" ;; esac
+	[ -e "/sys/class/net/$DEV" ] || die "no device $DEV"
+	[ ! -e "/sys/class/net/$DEV/brport" ] || die "$DEV belongs to a bridge (the LAN)"
+	U=$(uci show network | sed -n "s/^network\.\([a-z0-9_]*\)\.device='$DEV'$/\1/p" | grep -vx "$N" | grep -vx "${N}6" | head -n 1)
+	[ -z "$U" ] || die "$DEV is used by the interface $U"
+	case "$4" in
+	dhcp) ;;
+	static) echo "$5 $6" | grep -Eq '^[0-9]+(\.[0-9]+){3}/[0-9]+ [0-9]+(\.[0-9]+){3}$' || die "static: ADDR/PREFIX GATEWAY" ;;
+	*) die "proto: dhcp | static" ;;
+	esac
+	M=$(uci -q get "network.$N.metric")
+	[ -n "$M" ] || { M=20; while uci show network | grep -q "\.metric='$M'$"; do M=$((M + 10)); done; }
+	begin
+	uci set "network.$N=interface"; uci set "network.$N.device=$DEV"; uci set "network.$N.proto=$4"
+	uci set "network.$N.metric=$M"; uci set "network.$N.peerdns=0"
+	uci -q delete "network.$N.ipaddr"; uci -q delete "network.$N.netmask"; uci -q delete "network.$N.gateway"
+	[ "$4" = dhcp ] || { uci set "network.$N.ipaddr=$5"; uci set "network.$N.gateway=$6"; }
+	uci -q get "firewall.$Z.network" | tr ' ' '\n' | grep -qx "$N" || uci add_list "firewall.$Z.network=$N"
+	finish ;;
+delete)
+	[ -n "$T" ] || die "no such interface"
+	U=$(uci show wanfailover 2>/dev/null | sed -n "s/^wanfailover\.\([a-z0-9]*\)\.iface='$N'$/\1/p")
+	[ -z "$U" ] || die "the line $U uses it"
+	begin
+	uci delete "network.$N"; uci -q del_list "firewall.$Z.network=$N"
+	finish ;;
+confirm) [ -d $K ] || die "the time is over: the last settings are back"; rm -rf $K; echo ok ;;
+pending) [ -d $K ] && echo 1 || echo 0 ;;
+*) sed -n '2,4p' "$0"; exit 1 ;;
+esac

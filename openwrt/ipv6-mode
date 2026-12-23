@@ -1,0 +1,71 @@
+#!/bin/sh
+# IPv6 of the router over one modem: the interface in wanfailover.main.ipv6_iface (default wan2).
+#   ipv6-mode off | router | lan | status (JSON)
+# router: OpenWrt itself gets an address (interface wan6, SLAAC).
+# lan:    it also announces itself as the IPv6 gateway on br-lan. Mobile modems give a single /64, so the devices get the ULA
+#         prefix and are masqueraded. ra_default 1 announces the router although the prefix is private, also while the
+#         modem has no IPv6: the devices then get "unreachable" at once and use IPv4.
+# Which destinations the devices may reach is decided by nuctun-ctl.sh (chain v6), in every mode.
+# The announcement has its own dhcp section (lan6): dhcp.lan keeps ignore=1, the DHCP server of the LAN is the modem of the LAN.
+IF6=$(uci -q get wanfailover.main.ipv6_iface || echo wan2)
+DEV=$(uci -q get "network.$IF6.device")
+ZONE=$(uci show firewall | sed -n "s/^\(firewall\..*\)\.name='wan'$/\1/p")
+
+mode() {
+	if uci -q get dhcp.lan6 >/dev/null; then echo lan
+	elif uci -q get network.wan6 >/dev/null; then echo router
+	else echo off; fi
+}
+
+apply() {
+	uci -q delete dhcp.lan6; uci -q delete network.wan6; uci -q delete $ZONE.masq6
+	if [ "$1" != off ]; then
+		uci batch <<-END
+			set network.wan6=interface
+			set network.wan6.device=$DEV
+			set network.wan6.proto=dhcpv6
+			set network.wan6.reqaddress=try
+			set network.wan6.reqprefix=no
+			set network.wan6.sourcefilter=0
+			set network.wan6.peerdns=0
+			set network.wan6.metric=20
+		END
+	fi
+	if [ "$1" = lan ]; then
+		uci batch <<-END
+			set $ZONE.masq6=1
+			set dhcp.lan6=dhcp
+			set dhcp.lan6.interface=lan
+			set dhcp.lan6.ignore=0
+			set dhcp.lan6.dhcpv4=disabled
+			set dhcp.lan6.dhcpv6=disabled
+			set dhcp.lan6.ra=server
+			set dhcp.lan6.ra_default=1
+			set dhcp.lan6.ra_flags=none
+			set dhcp.lan6.dns_service=0
+		END
+	fi
+	uci commit network; uci commit firewall; uci commit dhcp
+	{ /etc/init.d/network reload; /etc/init.d/firewall reload; /etc/init.d/dnsmasq reload; /etc/init.d/odhcpd reload; } >/dev/null 2>&1
+	sleep 4
+	# the firewall reload emptied the learned kill switch sets; dnsmasq fills them only with fresh answers, so drop its cache too
+	{ kill -HUP "$(cat /tmp/nuctun/dnsmasq.pid)"; /usr/sbin/killswitch refresh; } >/dev/null 2>&1 </dev/null &
+}
+
+case "$1" in
+off|router|lan)
+	[ -n "$DEV" ] && [ -n "$ZONE" ] || { echo "no $IF6 device or no wan zone"; exit 1; }
+	[ "$1" != lan ] || nft list chain inet nuctun v6 >/dev/null 2>&1 || { echo "nuctun has no IPv6 filter (redirect is off)"; exit 1; }
+	OLD=$(mode)
+	apply "$1"
+	if grep -qs '^dhcp-range' /var/etc/dnsmasq.conf.*; then   # must never happen: the router would become a second DHCP server
+		apply off
+		echo "dnsmasq got a dhcp-range, IPv6 switched off"; exit 1
+	fi
+	echo "ipv6: $OLD -> $1" ;;
+status|"")
+	A=$(ip -6 addr show dev "$DEV" scope global 2>/dev/null | sed -n 's/^ *inet6 \([23][^/ ]*\).*/\1/p' | head -n 1)
+	P=$([ -n "$A" ] && ping -6 -c 1 -W 2 2606:4700:4700::1111 2>/dev/null | sed -n 's/.*time=\([0-9]*\).*/\1/p')
+	printf '{"ok":true,"mode":"%s","iface":"%s","addr":"%s","ping":%s}\n' "$(mode)" "$IF6" "$A" "${P:-null}" ;;
+*) echo "usage: ipv6-mode off|router|lan|status"; exit 1 ;;
+esac

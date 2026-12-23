@@ -1,0 +1,23 @@
+#!/bin/bash
+# PolRah: curl through every tunnel listener and show exit IP/country and the line used
+# (tx bytes per line). Logins are read here and never printed.   v2ray-check [TUNNEL...]
+export LC_ALL=C
+E=${V2_ETC:-/etc/mihomo}; NET=$(python3 "${V2_SHARE:-/usr/share/nucpanel-v2ray}/netcfg.py" show) || exit 1
+LAN=$(jq -r .lan.ip <<< "$NET")
+mapfile -t LINES_ON < <(jq -r '.lines[] | select(.enabled) | "\(.id) \(.dev)"' <<< "$NET")
+URL=https://www.cloudflare.com/cdn-cgi/trace
+tx() { cat "/sys/class/net/$1/statistics/tx_bytes"; }
+for c in ${@:-$(jq -r 'keys[]' $E/ports.json)}; do
+	port=$(jq -r --arg c "$c" '.[$c]' $E/ports.json)
+	cred=$(jq -r --arg c "$c" '.[$c] | "\(.user):\(.pass)"' $E/listeners.json)
+	t=(); for l in "${LINES_ON[@]}"; do t+=("$(tx "${l#* }")"); done
+	out=$(curl -s -m 15 --socks5-hostname "$LAN:$port" -U "$cred" -w '\nhttp=%{http_code} t=%{time_total}' $URL 2>&1)
+	line=-; best=3000; txt=
+	for i in "${!LINES_ON[@]}"; do   # the line with the most traffic of this request
+		l=${LINES_ON[i]}; d=$(( $(tx "${l#* }") - t[i] )); txt+=" ${l% *} +$d"
+		(( d > best )) && { best=$d; line=${l% *}; }
+	done
+	printf '%-3s port %s  %s  ip=%s loc=%s  line=%s (tx%s)\n' "$c" "$port" \
+		"$(echo "$out" | grep -o 'http=[0-9].*')" "$(echo "$out" | sed -n 's/^ip=//p')" "$(echo "$out" | sed -n 's/^loc=//p')" \
+		"$line" "$txt"
+done

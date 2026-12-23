@@ -1,0 +1,10 @@
+[Unit]
+Description=PolRah: refresh subscriptions, measure exit countries, rebuild xray config
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=XRAY_LOCATION_ASSET=/usr/local/share/xray
+ExecStart=/usr/local/sbin/v2ray-update
+TimeoutStartSec=15min

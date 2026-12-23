@@ -1,0 +1,418 @@
+#!/usr/bin/lua
+-- PolRah router agent: samples latency every 10 s (one hour ring), keeps the
+-- status snapshot that the CGI (/www/cgi-bin/nucpanel) serves, and records
+-- events (uplink switch, modem up/down, Passwall2 up/down, exit change).
+package.path = "/usr/lib/nucpanel/?.lua;" .. package.path
+local np = require "nucpanel"
+local jsonc = require "luci.jsonc"
+
+local DIR = np.DIR
+local RING = 360          -- 360 x 10 s = one hour
+local PERIOD = 10
+os.execute("mkdir -p " .. DIR .. " " .. np.ETC)
+
+local function ping_ms(dev, target)
+	local out = np.exec(string.format("ping -q -c 1 -W 1 -I %s %s", dev, target))
+	local avg = out:match("min/avg/max = [%d%.]+/([%d%.]+)/")
+	return avg and math.floor(tonumber(avg) + 0.5) or nil
+end
+
+-- curl option that sends the tunnel probes (reachability, exit) through the nuctun socks inbound when
+-- uci nucpanel.main.tunnel_proxy (socks5h://127.0.0.1:1171) is set; empty = the router's own traffic, as Passwall2 proxies it
+local function proxy_arg()
+	local p = np.cfg("tunnel_proxy", "")
+	return p ~= "" and ("-x " .. string.format("%q", p)) or ""
+end
+
+local function curl_ms(url, extra)
+	local out = np.trim(np.exec(string.format(
+		"curl -s -o /dev/null -m 5 %s -w '%%{http_code} %%{time_total}' %q", extra or "", url)))
+	local code, t = out:match("^(%d+) ([%d%.]+)$")
+	if code and tonumber(code) > 0 and tonumber(code) < 500 then
+		return math.floor(tonumber(t) * 1000 + 0.5)
+	end
+	return nil
+end
+
+local function ifinfo(iface)
+	local st = jsonc.parse(np.exec("ifstatus " .. iface)) or {}
+	local r = { up = st.up == true, device = st.l3_device or "" }
+	if st["ipv4-address"] and st["ipv4-address"][1] then r.ip = st["ipv4-address"][1].address end
+	for _, rt in ipairs(st.route or {}) do
+		if rt.target == "0.0.0.0" then r.gateway = rt.nexthop end
+	end
+	return r
+end
+
+local function public_ip(dev)
+	if not dev or dev == "" then return nil end
+	local urls = {
+		np.cfg("ipecho_url", "https://ipv4.icanhazip.com"),
+		"https://ipv4.icanhazip.com",
+		"https://api.ipify.org",
+		"https://checkip.amazonaws.com",
+	}
+	for _, url in ipairs(urls) do
+		-- Passwall routes marked destinations into its tunnel. Resolve the echo
+		-- host and temporarily put its addresses in Passwall's direct nft set.
+		-- The resolved address is also handed to curl (--resolve), so the request
+		-- bound to the modem's device needs no DNS of its own.
+		local host = url:match("^https?://([^/:]+)")
+		local resolve = ""
+		if host and host:match("^[%w%.%-]+$") then
+			local dns = np.exec("nslookup " .. host .. " 127.0.0.1")
+			for ip in dns:gmatch("Address:%s*(%d+%.%d+%.%d+%.%d+)") do
+				if ip ~= "127.0.0.1" then
+					np.exec("nft add element inet passwall2 psw2_direct { " .. ip .. " timeout 600s }")
+					if resolve == "" then
+						local port = url:match("^https://") and 443 or 80
+						resolve = string.format("--resolve %s:%d:%s", host, port, ip)
+					end
+				end
+			end
+		end
+		local out = np.trim(np.exec(string.format("curl -4 -s -m 8 %s --interface %q %q", resolve, dev, url)))
+		if out:match("^%d+%.%d+%.%d+%.%d+$") then return out end
+	end
+	return nil
+end
+
+local function failover_status()
+	local s = np.readfile("/tmp/wanfailover.status") or ""
+	local st = { primary = s:match("primary=([%w_]+)%("), active = s:match("active=([%w_]+)") }
+	for iface, state in s:gmatch("=([%w_]+)%((%w+)%)") do st[iface] = state end
+	return st
+end
+
+local function exit_label(info)
+	if not info or not info.ip then return "" end
+	for _, m in ipairs(np.uci_list("nucpanel", "main", "exit_map")) do
+		local key, name = m:match("^(.-)=(.*)$")
+		if key and ((info.ip == key) or ((info.org or ""):find(key, 1, true))) then return name end
+	end
+	return "subscription"
+end
+
+local function query_exit()
+	local primary = np.cfg("ipinfo_url", "https://ipapi.co/json/")
+	local urls = { primary }
+	if primary ~= "https://ipapi.co/json/" then
+		urls[#urls + 1] = "https://ipapi.co/json/"
+	end
+	urls[#urls + 1] = "https://ipwho.is/"
+	for _, url in ipairs(urls) do
+		local j = jsonc.parse(np.exec("curl -4 -s -m 8 " .. proxy_arg() .. " " .. string.format("%q", url)))
+		if j and j.ip and j.ip ~= "" and j.status ~= 429 and j.success ~= false then
+			local connection = j.connection or {}
+			return {
+				ip = j.ip,
+				country = j.country_code or j.country or "",
+				city = j.city or "",
+				org = j.org or connection.org or "",
+			}
+		end
+	end
+	return nil
+end
+
+-- Remaining quota and expiry of every subscription: the V2ray service (tunnel server) reads them from the info
+-- pseudo-nodes of the subscription when it refreshes it (v2ray-update, GET /subs). Passwall2 used to be the source.
+-- Returns { { name, remaining, expire }, ... }; asked at most every 5 minutes, the last answer is kept when the tunnel server is unreachable.
+local subs_cache, subs_at = {}, 0
+local function subscriptions(now)
+	if now - subs_at >= 300 then
+		subs_at = now
+		local code, d = np.v2ray_call("GET", "subs", 4)
+		if code == 200 and type(d) == "table" and type(d.subscriptions) == "table" then subs_cache = d.subscriptions end
+	end
+	return subs_cache
+end
+
+local function sub_remaining(list)
+	for _, s in ipairs(list) do
+		if s.remaining and s.remaining ~= "" then return s.remaining end
+	end
+	return nil
+end
+
+-- modem radio signal ------------------------------------------------------
+-- ZLT X20: POST /cgi-bin/http.cgi {"cmd":205} without login (ZLT modems with this page only)
+local function zlt_signal(host)
+	local out = np.exec(string.format(
+		"curl -s -m 5 -H 'Content-Type: application/json' -d '{\"cmd\":205,\"method\":\"GET\",\"sessionId\":\"\",\"language\":\"EN\"}' http://%s/cgi-bin/http.cgi", host))
+	local j = jsonc.parse(out)
+	if not j or not j.success then return nil end
+	return {
+		type = j.network_type_str or "", operator = j.network_operator or "", band = j.currentband or "",
+		rsrp = tonumber(j.RSRP), rsrq = tonumber(j.RSRQ), sinr = tonumber(j.SINR), rssi = tonumber(j.RSSI),
+		bars = tonumber(j.signal_lvl), bars_max = 5,
+	}
+end
+
+-- Huawei HiLink (TF-i60 = B612): without login only the bars and network type;
+-- RSRP/SINR (api/device/signal) need a login (error 100003)
+local HW_NET = { [0] = "", [19] = "LTE", [101] = "LTE+", [1011] = "LTE+", [41] = "3G", [46] = "3G", [65] = "3G" }
+local function hilink_signal(host)
+	local tok = np.exec(string.format("curl -s -m 4 http://%s/api/webserver/SesTokInfo", host))
+	local ses = tok:match("<SesInfo>(.-)</SesInfo>") or ""
+	local tk = tok:match("<TokInfo>(.-)</TokInfo>") or ""
+	local hdr = string.format("-H 'Cookie: %s' -H '__RequestVerificationToken: %s'", ses, tk)
+	local st = np.exec(string.format("curl -s -m 4 %s http://%s/api/monitoring/status", hdr, host))
+	local bars = tonumber(st:match("<SignalIcon>(%d+)</SignalIcon>") or "")
+	if not bars then return nil end
+	local nt = tonumber(st:match("<CurrentNetworkType>(%d+)</CurrentNetworkType>") or "0") or 0
+	local plmn = np.exec(string.format("curl -s -m 4 %s http://%s/api/net/current-plmn", hdr, host))
+	local r = { type = HW_NET[nt] or tostring(nt), operator = plmn:match("<FullName>(.-)</FullName>") or "",
+		bars = bars, bars_max = 5 }
+	local sig = np.exec(string.format("curl -s -m 4 %s http://%s/api/device/signal", hdr, host))
+	local function num(tag)
+		local v = sig:match("<" .. tag .. ">(.-)</" .. tag .. ">")
+		return v and tonumber((v:gsub("[^%d%-%.]", ""))) or nil
+	end
+	r.rsrp, r.rsrq, r.sinr, r.rssi, r.band = num("rsrp"), num("rsrq"), num("sinr"), num("rssi"), sig:match("<band>(.-)</band>")
+	return r
+end
+
+-- Passwall2 writes xray logs into /tmp (RAM). With loglevel info/debug they grow by hundreds of MB a day,
+-- fill /tmp and break every state file. Truncate any that passes the cap. xray does not open the log with
+-- O_APPEND, so after truncation it keeps writing at its old offset and the file turns sparse: the apparent
+-- size stays huge while the RAM used is small. Measure the allocated size (du), not the apparent one.
+local XRAY_LOG_CAP_KB = 20 * 1024
+local function trim_xray_logs()
+	local out = np.exec("du -k /tmp/etc/passwall2/*.log /tmp/etc/passwall2/acl/*.log 2>/dev/null")
+	for kb, path in out:gmatch("(%d+)%s+(/[^\n]+)") do
+		kb = tonumber(kb)
+		if kb > XRAY_LOG_CAP_KB then
+			local f = io.open(path, "w")
+			if f then
+				f:close()
+				np.event("passwall", string.format("xray log %s trimmed (%d MB); lower Passwall2 log level",
+					path:match("[^/]+$"), math.floor(kb / 1024)))
+			end
+		end
+	end
+end
+
+-- state kept between loops
+local latency = np.readjson(DIR .. "/latency.json") or {}
+local prev = {}
+local last_exit, last_pub = 0, 0
+local exit_info = np.readjson(DIR .. "/exit.json") or {}
+local cached_status = np.readjson(DIR .. "/status.json") or {}
+local pub = {}   -- by interface, like signal
+for _, m in ipairs(cached_status.modems or {}) do pub[m.id] = m.public_ip or "" end
+local tun_fails = 0
+local signal = {}
+local SIGNAL = { zlt = zlt_signal, hilink = hilink_signal }
+local last_sig = 0
+local ks_blocked, last_ks = nil, 0
+
+-- traffic history of nuctun's xray outbounds (o-<cc>, direct, block, ...) and of "bypass" (skips xray): every 60 s the growth of the xray counters is
+-- added to the day and the month. RAM copy each sample, /etc copy every 10 min (a reboot loses at most that much).
+-- A new xray pid or a counter below the last one means xray restarted: the whole counter is new traffic.
+-- Days and months are Tehran's (UTC+3:30, no DST): the router clock is UTC.
+local TR_RAM, TR_ETC, TR_DAYS, TR_TZ = DIR .. "/traffic.json", np.ETC .. "/traffic.json", 90, 12600
+local tr = np.readjson(TR_RAM) or {}
+local tr_etc = np.readjson(TR_ETC) or {}
+if (tonumber(tr_etc.t) or 0) > (tonumber(tr.t) or 0) then tr = tr_etc end
+tr.days, tr.months, tr.last = tr.days or {}, tr.months or {}, tr.last or {}
+local last_tr, last_tr_save = 0, os.time()
+
+local function traffic_sample(now)
+	local pid = np.trim(np.readfile("/tmp/nuctun/xray.pid") or "")
+	if pid == "" then return end
+	local st = jsonc.parse(np.exec("xray api statsquery --server=127.0.0.1:10185 -pattern 'outbound>>>'"))
+	if not st then return end   -- xray down or busy: the next sample takes the growth
+	local cur = {}
+	for _, s in ipairs(st.stat or {}) do
+		local tag, dir = (s.name or ""):match("^outbound>>>(.+)>>>traffic>>>(%a+)link$")
+		if tag and tag ~= "api" and tag ~= "l-both" then   -- l-both loops back into the l-<line> outbounds, which count it
+			cur[tag] = cur[tag] or { d = 0, u = 0 }
+			cur[tag][dir == "down" and "d" or "u"] = tonumber(s.value) or 0
+		end
+	end
+	-- "bypass": traffic that skips xray (direct4, e.g. Iran), nft counters of nuctun-ctl.sh; they reset with the nft table,
+	-- not with xray, so their baseline does not follow the xray pid
+	local nc = jsonc.parse(np.exec("nft -j list counters table inet nuctun 2>/dev/null") or "")
+	for _, o in ipairs((nc and nc.nftables) or {}) do
+		local dir = o.counter and (o.counter.name or ""):match("^bypass_(%a+)$")
+		if dir then cur.bypass = cur.bypass or { d = 0, u = 0 }; cur.bypass[dir == "down" and "d" or "u"] = tonumber(o.counter.bytes) or 0 end
+	end
+	local day, month = os.date("!%Y-%m-%d", now + TR_TZ), os.date("!%Y-%m", now + TR_TZ)
+	tr.days[day], tr.months[month] = tr.days[day] or {}, tr.months[month] or {}
+	local same = tr.pid == pid
+	for tag, c in pairs(cur) do
+		local l = (same or tag == "bypass") and tr.last[tag] or { d = 0, u = 0 }
+		for _, k in ipairs({ "d", "u" }) do
+			local inc = c[k] >= (l[k] or 0) and c[k] - (l[k] or 0) or c[k]
+			if inc > 0 then
+				for _, p in ipairs({ tr.days[day], tr.months[month] }) do
+					p[tag] = p[tag] or { d = 0, u = 0 }
+					p[tag][k] = p[tag][k] + inc
+				end
+			end
+		end
+	end
+	tr.pid, tr.last, tr.t = pid, cur, now
+	local keep = os.date("!%Y-%m-%d", now + TR_TZ - TR_DAYS * 86400)
+	for d in pairs(tr.days) do if d < keep then tr.days[d] = nil end end
+	np.writejson(TR_RAM, tr)
+	if now - last_tr_save >= 600 then np.writejson(TR_ETC, tr); last_tr_save = now end
+end
+
+np.event("agent", "started " .. np.VERSION)
+
+while true do
+	local now = os.time()
+	local target = np.cfg("ping_target", "217.218.155.155")
+	local lines = np.lines()   -- read every time: the panel can change them
+	for _, l in ipairs(lines) do
+		l.info = ifinfo(l.iface)
+		l.dev = l.info.up and l.info.device ~= "" and l.info.device or nil
+	end
+
+	-- latency sample
+	local sample = {
+		t = now,
+		-- not a Google host: list gemini sends those to another tunnel than the default one
+		tun = curl_ms(np.cfg("tunnel_url", "http://cp.cloudflare.com/generate_204"), proxy_arg()),
+	}
+	local internet = false
+	for _, l in ipairs(lines) do   -- ping of each line under its id
+		l.ping = l.dev and ping_ms(l.dev, target) or nil
+		sample[l.id] = l.ping
+		internet = internet or l.ping ~= nil
+	end
+	sample.irc = sample.irancell   -- older name of this field, read by a client app
+	-- tunnel state with hysteresis: down only after two failed samples in a row (20 s)
+	if sample.tun then tun_fails = 0 else tun_fails = tun_fails + 1 end
+	local tunnel_ok = tun_fails < 2
+
+	latency[#latency + 1] = sample
+	while #latency > RING do table.remove(latency, 1) end
+	np.writejson(DIR .. "/latency.json", latency)
+
+	-- exit (through the tunnel) every 120 s, or sooner when asked / after a change
+	local want_exit = (now - last_exit >= 120) or (np.readfile(DIR .. "/refresh_exit") ~= nil)
+	if want_exit and sample.tun then
+		os.remove(DIR .. "/refresh_exit")
+		local j = query_exit()
+		if j then
+			exit_info = { ip = j.ip, country = j.country, city = j.city, org = j.org, t = now }
+			exit_info.label = exit_label(exit_info)
+			np.writejson(DIR .. "/exit.json", exit_info)
+		end
+		last_exit = now
+	end
+
+	-- public IP of each modem (direct, bound to that uplink) every 300 s
+	if now - last_pub >= 300 then
+		-- Bind each request to the modem's device: a source address alone still
+		-- follows the main routing table and returns the IP of the active uplink.
+		for _, l in ipairs(lines) do
+			pub[l.iface] = l.dev and public_ip(l.dev) or pub[l.iface]
+		end
+		last_pub = now
+	end
+
+	-- radio signal of the modems every 30 s
+	if now - last_sig >= 30 then
+		signal = {}
+		for _, l in ipairs(lines) do
+			if l.dev and l.host ~= "" and SIGNAL[l.modem] then signal[l.iface] = SIGNAL[l.modem](l.host) end
+		end
+		last_sig = now
+	end
+
+	-- kill switch every 60 s; an event when a group rejected new packets
+	if now - last_ks >= 60 then
+		local k = np.killswitch()
+		if k.installed then
+			local cur = {}
+			for _, g in ipairs(k.groups) do
+				cur[g.id] = g.blocked
+				-- counters restart at zero after a firewall reload
+				if ks_blocked and ks_blocked[g.id] and g.blocked > ks_blocked[g.id] then
+					np.event("killswitch", string.format("blocked %d packets to %s outside the tunnel",
+						g.blocked - ks_blocked[g.id], g.name))
+				end
+			end
+			ks_blocked = cur
+		end
+		last_ks = now
+		trim_xray_logs()
+	end
+
+	local fo = failover_status()
+	local pw_enabled = np.uci_get("passwall2", "@global[0]", "enabled") == "1"
+	local pw_running = np.trim(np.exec("pgrep -f passwall2/bin/xray")) ~= ""
+	local profile = np.active_profile()
+	local profile_proto = np.uci_get("passwall2", profile, "protocol") or ""
+	local node = np.profile_destination(profile)
+
+	local modems, label = {}, {}
+	for i, l in ipairs(lines) do
+		label[l.iface] = l.label
+		modems[i] = { id = l.iface, line = l.id, name = l.label, state = fo[l.iface] or (l.info.up and "up" or "down"),
+			local_ip = l.info.ip or "", gateway = l.info.gateway or "", public_ip = pub[l.iface] or "",
+			ping = l.ping, active = (fo.active == l.iface), primary = (fo.primary == l.iface), signal = signal[l.iface] }
+	end
+
+	local subs = subscriptions(now)
+	local status = {
+		version = np.VERSION,
+		t = now,
+		uptime = np.trim(np.exec("cut -d. -f1 /proc/uptime")),
+		internet = internet,
+		tunnel_ok = tunnel_ok,
+		failover = fo,
+		modems = modems,
+		passwall = { enabled = pw_enabled, running = pw_running, node = node, node_name = np.node_name(node),
+			profile = profile, profile_name = np.node_name(profile), profile_protocol = profile_proto },
+		exit = exit_info,
+		tunnel_ms = sample.tun,
+		subscription_remaining = sub_remaining(subs),
+		subscriptions = subs,
+	}
+	np.writejson(DIR .. "/status.json", status)
+
+	-- events on change
+	if prev.active and prev.active ~= fo.active then
+		np.event("uplink", "active modem: " .. (label[fo.active] or fo.active or "none"))
+		os.execute("touch " .. DIR .. "/refresh_exit")
+	end
+	for _, l in ipairs(lines) do
+		local key = "st_" .. l.iface
+		local v = fo[l.iface]
+		if prev[key] and v and prev[key] ~= v then
+			np.event("modem", l.label .. " is " .. v)
+		end
+		prev[key] = v
+	end
+	if prev.pw ~= nil and prev.pw ~= pw_running then
+		np.event("passwall", pw_running and "Passwall2 running" or "Passwall2 stopped")
+	end
+	if prev.tun ~= nil and prev.tun ~= tunnel_ok then
+		np.event("tunnel", tunnel_ok and "tunnel is back" or "tunnel not responding")
+		if tunnel_ok then os.execute("touch " .. DIR .. "/refresh_exit") end
+	end
+	if prev.exit_ip and exit_info.ip and prev.exit_ip ~= exit_info.ip then
+		np.event("exit", string.format("exit %s %s (%s)", exit_info.ip, exit_info.country or "?", exit_info.label or ""))
+	end
+	prev.active, prev.pw, prev.tun, prev.exit_ip = fo.active, pw_running, tunnel_ok, exit_info.ip
+
+	-- daily usage baseline (first loop of each day)
+	local today = os.date("%Y-%m-%d")
+	local base = np.readjson(np.ETC .. "/usage_base.json")
+	if not base or base.day ~= today then
+		local nl = jsonc.parse(np.exec("nlbw -c json -g ip")) or {}
+		local hosts = {}
+		for _, row in ipairs(nl.data or {}) do hosts[row[1]] = { rx = row[3], tx = row[5] } end
+		np.writejson(np.ETC .. "/usage_base.json", { day = today, hosts = hosts })
+	end
+
+	if now - last_tr >= 60 then traffic_sample(now); last_tr = now end
+
+	local spent = os.time() - now
+	if spent < PERIOD then os.execute("sleep " .. (PERIOD - spent)) end
+end

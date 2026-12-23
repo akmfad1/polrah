@@ -1,0 +1,18 @@
+[Unit]
+Description=PolRah AmneziaWG bridge: mihomo loopback socks for vpn:// nodes
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/mihomo/awg/config.yaml
+
+[Service]
+ExecStart=/usr/local/bin/mihomo -d /etc/mihomo/awg -f /etc/mihomo/awg/config.yaml
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

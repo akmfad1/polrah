@@ -1,0 +1,114 @@
+#!/bin/sh
+# wanfailover: uplink failover for this side router (OpenWrt).
+#
+# netifd keeps its own default routes, one metric per uplink. This daemon adds
+# one extra default route with metric 1 via the active uplink: the configured
+# primary, or the first backup (in the order of the "line" sections) with a
+# better state.
+# State, from pings sent out through the uplink's device: up = any ext_ip
+# (foreign) answers; noext = only a track_ip (Iranian) does, foreign internet is
+# cut; down = nothing does. Without ext_ip there is no noext. Stopping the
+# daemon removes the metric-1 route, so the router falls back to plain netifd
+# routing.
+#
+# Config: /etc/config/wanfailover (config line '<id>' with option iface, written
+# by the panel)   Switch primary: wan-primary <id>
+# Status: /tmp/wanfailover.status   Log: logread -e wanfailover
+
+CFG=wanfailover
+STATUS=/tmp/wanfailover.status
+TAG=wanfailover
+
+get() { uci -q get "$CFG.main.$1"; }
+dev_of() { ifstatus "$1" 2>/dev/null | jsonfilter -q -e '@.l3_device'; }
+gw_of() { ifstatus "$1" 2>/dev/null | jsonfilter -q -e '@.route[@.target="0.0.0.0"].nexthop' | head -n 1; }
+
+answers() { # $1 = device, $2 = uci list; success if any address of the list replies through the device
+	local ip
+	for ip in $(get "$2"); do
+		ping -q -c 1 -W 1 -I "$1" "$ip" >/dev/null 2>&1 && return 0
+	done
+	return 1
+}
+
+probe() { # $1 = device; prints up | noext | down
+	[ -n "$1" ] || { echo down; return; }
+	answers "$1" ext_ip && { echo up; return; }
+	answers "$1" track_ip || { echo down; return; }
+	[ -n "$(get ext_ip)" ] && echo noext || echo up
+}
+
+uplinks() { # interfaces: the primary, then the other lines in order (without line sections: option backup)
+	local pri i
+	pri=$(get primary); echo "$pri"
+	for i in $(uci show "$CFG" 2>/dev/null | sed -n "s/^$CFG\.[^.]*\.iface='\([A-Za-z0-9_]*\)'$/\1/p" | grep . || get backup); do
+		[ "$i" = "$pri" ] || echo "$i"
+	done
+}
+
+rank() { case "$1" in up) echo 2 ;; noext) echo 1 ;; *) echo 0 ;; esac; }
+
+update() { # $1 = interface; keeps state_<if> (up|noext|down): worse after `down` probes in a row, better after `up`
+	local i="$1" st cnt new r0 r1 need
+	new=$(probe "$(dev_of "$i")")
+	eval st=\${state_$i:-up}
+	eval cnt=\${cnt_$i:-0}
+	r0=$(rank "$st"); r1=$(rank "$new")
+	if [ "$r1" -eq "$r0" ]; then
+		cnt=0
+	else
+		# cnt < 0 counts worse probes, > 0 better ones
+		if [ "$r1" -lt "$r0" ]; then
+			need=$(get down || echo 3)
+			[ "$cnt" -gt 0 ] && cnt=0
+			cnt=$((cnt - 1))
+		else
+			need=$(get up || echo 5)
+			[ "$cnt" -lt 0 ] && cnt=0
+			cnt=$((cnt + 1))
+		fi
+		[ "${cnt#-}" -ge "$need" ] && { st=$new; cnt=0; logger -t "$TAG" "$i is $st"; }
+	fi
+	eval state_$i=$st
+	eval cnt_$i=$cnt
+}
+
+cleanup() {
+	ip route del default metric 1 2>/dev/null
+	echo "stopped" > "$STATUS"
+	exit 0
+}
+trap cleanup TERM INT
+
+active=""
+logger -t "$TAG" "started"
+while true; do
+	want=""; best=-1; states=""; text=""; role=primary
+	for i in $(uplinks); do
+		update "$i"
+		eval s=\$state_$i
+		[ "$(rank "$s")" -gt "$best" ] && { want=$i; best=$(rank "$s"); }
+		states="$states $i:$s"; text="$text$role=$i($s) "; role=backup
+	done
+
+	gw=$(gw_of "$want"); dev=$(dev_of "$want")
+	if [ -n "$gw" ] && [ -n "$dev" ]; then
+		cur=$(ip route show default metric 1 | awk '{print $3" "$5; exit}')
+		if [ "$cur" != "$gw $dev" ]; then
+			ip route replace default via "$gw" dev "$dev" metric 1
+			# drop NAT state of the old uplink so connections re-establish on the new one
+			[ -n "$active" ] && [ "$active" != "$want" ] && conntrack -F >/dev/null 2>&1
+			logger -t "$TAG" "active uplink: $want ($gw dev $dev)"
+		fi
+		active="$want"
+	fi
+	echo "${text}active=${active:-none} $(date '+%F %T')" > "$STATUS"
+	# dest line:both of nuctun spreads connections over all modems: keep it off the worse ones
+	if [ "$states" != "$both" ]; then
+		both="$states"
+		[ -f /etc/nuctun/nuctun-ctl.sh ] && sh /etc/nuctun/nuctun-ctl.sh both
+	fi
+
+	sleep "$(get interval || echo 5)" &
+	wait $!
+done

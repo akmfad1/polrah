@@ -1,0 +1,14 @@
+#!/bin/sh
+# Choose the primary modem; the others are automatic backups.
+#   wan-primary <line id> | status      (ids: the "line" sections of /etc/config/wanfailover)
+case "$1" in
+	status|"")
+		cat /tmp/wanfailover.status 2>/dev/null || echo "wanfailover is not running"
+		ip route show default
+		exit 0 ;;
+esac
+case "$1" in *[!a-z0-9]*) p= ;; *) p=$(uci -q get "wanfailover.$1.iface") ;; esac
+[ -n "$p" ] || { echo "usage: wan-primary $(uci show wanfailover | sed -n 's/^wanfailover\.\([a-z0-9]*\)=line$/\1/p' | tr '\n' '|')status"; exit 1; }
+uci set wanfailover.main.primary="$p"
+uci commit wanfailover
+echo "primary set to $1 (applies within a few seconds)"

@@ -1,0 +1,19 @@
+[Unit]
+Description=PolRah: xray with one balancer per exit country
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/mihomo/xray/config.json
+
+[Service]
+Environment=XRAY_LOCATION_ASSET=/usr/local/share/xray
+ExecStart=/usr/local/bin/xray run -c /etc/mihomo/xray/config.json
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

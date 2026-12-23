@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# PolRah router agent (see /usr/sbin/nucpanel-agent, API /cgi-bin/nucpanel)
+START=99
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance
+	procd_set_param command /usr/bin/lua /usr/sbin/nucpanel-agent
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}

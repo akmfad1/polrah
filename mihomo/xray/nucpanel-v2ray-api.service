@@ -1,0 +1,11 @@
+[Unit]
+Description=PolRah status/control API (reads xray, sets the preferred line)
+After=network-online.target nucpanel-v2ray.service
+
+[Service]
+ExecStart=/usr/local/sbin/v2ray-api
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

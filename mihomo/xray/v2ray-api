@@ -1,0 +1,2559 @@
+#!/usr/bin/python3
+"""PolRah: API and web panel of the tunnel server; also read by the router CGI (a=v2ray, a=v2ray_prefer).
+GET  /status                 JSON: preferred line, per country port, active line/node/delay/exit IP, live node counts
+GET  /subs                   JSON: remaining quota / expiry of every subscription (written by v2ray-update)
+GET  /ipowner?ips=a,b    JSON: owner network (ASN, country, short name) of public IPv4 addresses (paths tab)
+GET  /tcping                JSON: TCP connect time (ms) to every node server out of the card of each line, cached 20 s
+POST /prefer?line=<line id>   the watcher moves every tunnel at once; the xray config follows, applied live (no restart)
+Every request needs "Authorization: Bearer <token in /etc/mihomo/panel.token>" (router CGI) or the cookie of a panel login.
+Web panel: GET /app/ (static, no login needed to load it), POST /login {user:"admin",pass} -> cookie, and the panel API
+(/lines, /lines/save|confirm, /routerlink, /setup/done, /subscriptions, /sub/add|edit|delete|via, /nodes, /node/add|edit|rename|delete|test, /tunnel/kill, /job, /job/start, /tcping/force, /core, /core/check,
+/srvtest, /srvtest/save|delete: path of every modem to the servers of the user's list);
+see the section below.
+Password: POST /passwd {old,new} from a logged-in panel, or `v2ray-api --setpass [password]`. Logins of the listeners are never returned."""
+import base64, contextlib, hashlib, hmac, json, os, re, secrets, socket, sqlite3, struct, subprocess, sys, threading, time, urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, quote
+
+# V2_* environment variables only for a side-by-side test copy (other dirs and ports); the service sets none
+E = os.environ.get("V2_ETC", "/etc/mihomo")
+X, S = E + "/xray", os.environ.get("V2_STATE", "/var/lib/mihomo")
+SHARE = os.environ.get("V2_SHARE", "/usr/share/nucpanel-v2ray")
+sys.path.insert(0, SHARE)
+import netcfg
+
+NET = netcfg.load()   # lines (modems), LAN, router: netcfg.py; replaced as a whole by net_use()
+LINES = {}            # str(n) -> line id of the lines in use, in their order of priority
+XAPI = "--server=" + os.environ.get("V2_XAPI", "127.0.0.1:10085")
+METRICS = "http://%s/debug/vars" % os.environ.get("V2_METRICS", "127.0.0.1:11111")
+
+
+def net_use(c):
+    """Make this net.json the one in use. LINES keeps its identity: every reader sees the new lines at once."""
+    global NET
+    NET = c
+    LINES.clear()
+    LINES.update((str(l["n"]), l["id"]) for l in netcfg.enabled(c))
+
+
+net_use(NET)
+BIND = (os.environ.get("V2_BIND", NET["lan"]["ip"]), int(os.environ.get("V2_PORT", "8780")))
+
+
+def line_n(lid):
+    """n of a line in use, None when there is no such line."""
+    return next((int(n) for n, i in LINES.items() if i == lid), None)
+
+
+def line_dev(lid):
+    return next(l["dev"] for l in NET["lines"] if l["id"] == lid)
+
+
+def line_name(n):
+    return next((l["name"] for l in NET["lines"] if str(l["n"]) == str(n)), str(n))
+
+
+def is_lan_ip(a):
+    """LAN nodes (a socks proxy on another machine) are dialed over the LAN card on every line."""
+    return bool(re.match(NET["lan"]["re"], str(a)))
+
+
+def load(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def status():
+    """Short state of every tunnel for the router API and the Delphi tab (?a=v2ray); the web panel uses /tunnels."""
+    res = []
+    for t in tunnels()["tunnels"]:
+        if t["off"]:                          # out of service: not shown in the Delphi app
+            continue
+        a = t["active"]
+        item = {"code": t["id"], "name": t["name"], "port": t["port"], "nodes": len(t["own"]), "alive": t["alive"], "active": None,
+                "group": t["group"] or "", "manual": t["manual"] or "", "manual_dead": t["manual_dead"], "web_only": t["web_only"] or "",
+                "backup": t["backup"]}
+        if a:   # line: a line id, both or chain
+            item["active"] = {"line": a["line"], "node": a["tag"].rstrip("|").split("|", 1)[-1], "source": a["tag"].split("|", 1)[0],
+                              "delay_ms": a["delay_ms"] or 0, "exit_ip": a["exit_ip"]}
+        res.append(item)
+    try:
+        updated = int(os.path.getmtime(X + "/config.json"))
+    except OSError:
+        updated = 0
+    # phase 2: the Delphi app shows the watcher events (tray notifications) and the subscriptions' quota
+    return {"ok": True, "prefer": prefer_get(), "lines": lines_public(), "lan": NET["lan"], "router": NET.get("router", ""), "config_time": updated, "countries": res,
+            "events": CTRL["events"][-30:], "subs": subs()["subscriptions"], "hide": hide_get(), "setup": setup_get()}
+
+
+def subs():
+    """Remaining quota and expiry of every subscription, as read by v2ray-update from its info pseudo-nodes."""
+    res = []
+    for name in sorted(n[4:-5] for n in os.listdir(S) if n.startswith("sub.") and n.endswith(".json")):
+        d = load(S + "/sub." + name + ".json", {})
+        if d.get("remaining") or d.get("expire"):
+            res.append({"name": name, "remaining": d.get("remaining", ""), "expire": d.get("expire", "")})
+    return {"ok": True, "subscriptions": res}
+
+
+_TC = {"t": 0, "data": None}
+
+
+def _conn(ip, port, dev, timeout=3.0):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
+        s.settimeout(timeout)
+        t = time.monotonic()
+        s.connect((ip, port))
+        return max(1, round((time.monotonic() - t) * 1000))
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
+def tcping():
+    """TCP connect time to each node server of the xray config, bound to each modem NIC (hysteria is UDP: not testable by TCP)."""
+    if _TC["data"] and time.time() - _TC["t"] < 20:
+        return _TC["data"]
+    cfg = load(X + "/config.json", {})
+    sel = {t: b["tag"] for b in cfg.get("routing", {}).get("balancers", []) for t in b.get("selector", [])}
+    nodes = {}
+    for o in cfg.get("outbounds", []):
+        t = o.get("tag", "")
+        s = o.get("settings", {}) if isinstance(o.get("settings"), dict) else {}
+        if re.match(r"e\d\|", t) and t[3:] not in nodes and s.get("address") and s.get("port"):
+            base = t[3:]
+            nodes[base] = {"name": base.rstrip("|").split("|", 1)[-1], "source": base.split("|", 1)[0],
+                           "country": sel.get(t, ""), "proto": o.get("protocol", ""), "host": s["address"], "port": int(s["port"])}
+
+    def work(n):
+        try:
+            n["ip"] = socket.getaddrinfo(n["host"], n["port"], socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+        except Exception:
+            n["ip"] = ""
+        udp = n["proto"] == "hysteria" or n["host"] == "127.0.0.1"
+        for line in LINES.values():
+            dev = line_dev(line)
+            lan_other = dev != NET["lan"]["dev"] and is_lan_ip(n["ip"])   # a LAN node is dialed over the LAN card only
+            n[line] = None if (udp or not n["ip"] or lan_other) else _conn(n["ip"], n["port"], dev)
+        n["udp"] = udp
+        return n
+
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        res = list(ex.map(work, nodes.values()))
+    res.sort(key=lambda n: (n["country"], n["name"]))
+    data = {"ok": True, "t": int(time.time()), "nodes": res}
+    _TC["t"], _TC["data"] = time.time(), data
+    return data
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Web panel (http://<lan ip>:8780/app/): login with a password (cookie session) or the router's Bearer token.
+# State: /etc/mihomo/subs.json (subscriptions), /etc/mihomo/manual.json (hand-added share links), both mode 600.
+# ---------------------------------------------------------------------------------------------------------------
+WEB = os.environ.get("V2_WEB", SHARE + "/web")
+UPDATE = os.environ.get("V2_UPDATE", "/usr/local/sbin/v2ray-update")
+XRAY = "/usr/local/bin/xray"
+CORE = os.environ.get("V2_CORE", "/usr/local/sbin/v2ray-core")
+L2X = ["perl", SHARE + "/links2xray.pl"]
+AWG = ["python3", SHARE + "/awg-bridge"]
+TOOL_ENV = {"LC_ALL": "C", "PATH": "/usr/local/bin:/usr/bin:/bin", "V2_ETC": E, "V2_STATE": S}
+NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
+URL_RE = re.compile(r"^https?://[^\s'\"]{4,1000}$")
+LINK_RE = re.compile(r"^(vless|vmess|trojan|ss|hysteria2|hy2|wireguard|wg|socks|vpn)://[^\s'\"]{6,4000}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
+CRED_RE = re.compile(r"^[^\s'\"]{1,128}$")
+
+
+def is_lan(ob):
+    s = ob.get("settings") if isinstance(ob.get("settings"), dict) else {}
+    return is_lan_ip(s.get("address", ""))
+MIME = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "qrcode.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8", "router.tgz": "application/gzip", "favicon.svg": "image/svg+xml", "Vazirmatn.woff2": "font/woff2"}
+SESSIONS = {}        # sha256(sid) -> expiry, kept in SESSIONS_FILE so a restart does not log anybody out
+FAILS = {}           # client ip -> recent failed login times
+SESSION_TTL = 30 * 86400
+SESSIONS_FILE = S + "/sessions.json"
+SESS_LOCK = threading.Lock()
+FILE_LOCK = threading.Lock()
+TEST_LOCK = threading.Lock()
+
+
+def sid_key(sid):
+    return hashlib.sha256(sid.encode()).hexdigest()
+
+
+def sessions_changed(keep=None):
+    """Drop expired sessions (and, with keep, every one but that sid's) and write SESSIONS_FILE."""
+    now = time.time()
+    with SESS_LOCK:
+        for k in [k for k, v in SESSIONS.items() if v < now or (keep and k != sid_key(keep))]:
+            del SESSIONS[k]
+        try:
+            save_json(SESSIONS_FILE, SESSIONS)
+        except Exception:
+            pass
+
+
+def save_json(path, obj):
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def migrate_subs():
+    """First start: subs.env (FREE_URL, VIP_URL) becomes subs.json; subs.env stays as it is (v2ray-update only falls back to it)."""
+    if os.path.exists(E + "/subs.json"):
+        return
+    out = []
+    try:
+        for line in open(E + "/subs.env", encoding="utf-8"):
+            m = re.match(r"^\s*(FREE|VIP)_URL=(['\"]?)(.*?)\2\s*$", line)
+            if m:
+                out.append({"name": "Free" if m.group(1) == "FREE" else "VIP", "url": m.group(3), "enabled": True})
+    except OSError:
+        pass
+    if out:
+        save_json(E + "/subs.json", out)
+
+
+def sub_list():
+    return load(E + "/subs.json", [])
+
+
+def subscriptions():
+    quota = {s["name"]: s for s in subs()["subscriptions"]}
+    res = []
+    for s in sub_list():
+        ob = load(S + "/ob." + s["name"] + ".json", [])
+        q = quota.get(s["name"], {})
+        res.append({"name": s["name"], "url": s["url"], "enabled": s.get("enabled", True), "nodes": len(ob),
+                    "remaining": q.get("remaining", ""), "expire": q.get("expire", ""), "fetched": int(os.path.getmtime(S + "/ob." + s["name"] + ".json")) if ob else 0,
+                    "title": load(S + "/sub." + s["name"] + ".json", {}).get("title", "")})   # profile-title header
+    return {"ok": True, "subscriptions": res, "via": subs_via()}
+
+
+def subs_via():
+    """Path of the subscription fetches (v2ray-update sub_via): <line id> | <tunnel id>."""
+    try:
+        return open(E + "/subs.via").read().strip() or next(iter(LINES.values()))
+    except OSError:
+        return next(iter(LINES.values()))
+
+
+def sub_edit(action, b):
+    if action == "via":
+        v = str(b.get("via", ""))
+        if v not in LINES.values() and v not in load(E + "/ports.json", {}):
+            return 400, {"ok": False, "error": "via: a line or a tunnel id"}
+        with open(E + "/subs.via", "w") as f:
+            print(v, file=f)
+        return 200, {"ok": True, "via": v}
+    name = str(b.get("name", ""))
+    with FILE_LOCK:
+        lst = sub_list()
+        cur = next((s for s in lst if s["name"] == name), None)
+        if action == "add":
+            url = str(b.get("url", "")).strip()
+            if not NAME_RE.match(name) or name.lower() == "manual":
+                return 400, {"ok": False, "error": "name: letters, digits, _ and - (up to 20), not 'Manual'"}
+            if cur:
+                return 400, {"ok": False, "error": "a subscription with this name exists"}
+            if not URL_RE.match(url):
+                return 400, {"ok": False, "error": "url must be http(s)://..."}
+            lst.append({"name": name, "url": url, "enabled": True})
+        elif not cur:
+            return 404, {"ok": False, "error": "unknown subscription"}
+        elif action == "edit":
+            if "url" in b:
+                url = str(b["url"]).strip()
+                if not URL_RE.match(url):
+                    return 400, {"ok": False, "error": "url must be http(s)://..."}
+                cur["url"] = url
+            if "enabled" in b:
+                cur["enabled"] = bool(b["enabled"])
+        elif action == "delete":
+            lst = [s for s in lst if s["name"] != name]
+        save_json(E + "/subs.json", lst)
+    return 200, {"ok": True, "note": "saved; press Fetch or Apply to use it"}
+
+
+def manual_list():
+    return load(E + "/manual.json", [])
+
+
+def link_outbound(link, prefix="Test|"):
+    """The xray outbound of one share link (via links2xray.pl), or None."""
+    try:
+        p = subprocess.run(L2X + [prefix], input=link + "\n", capture_output=True, text=True, timeout=10, env=TOOL_ENV)
+        arr = json.loads(p.stdout)
+        return arr[0] if len(arr) == 1 else None
+    except Exception:
+        return None
+
+
+def xray_check(ob):
+    """'' if xray accepts this outbound, else the last part of its error (one bad node makes the build refuse the whole config)."""
+    os.makedirs("/run/v2ray-api", mode=0o700, exist_ok=True)
+    path = "/run/v2ray-api/check-%d.json" % os.getpid()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"log": {"loglevel": "none"}, "outbounds": [ob]}, f)
+    try:
+        p = subprocess.run([XRAY, "run", "-test", "-c", path], capture_output=True, text=True, timeout=20)
+        return "" if p.returncode == 0 else ((p.stdout + p.stderr).strip().splitlines() or ["?"])[-1].split(" > ")[-1]
+    finally:
+        os.remove(path)
+
+
+def is_awg_input(s):
+    return s.startswith("vpn://") or ("[Interface]" in s and "[Peer]" in s)
+
+
+def awg_check(raw, line=None):
+    """Validate a vpn:// link or raw .conf with awg-bridge/mihomo; returns (info_dict, '')."""
+    if line_n(line) is not None:
+        largs = ["--line", line]
+    elif line is not None:
+        largs = ["--line", "auto"]
+    else:
+        largs = []
+    cmd = AWG + ["check"] + largs
+    try:
+        p = subprocess.run(cmd, input=raw, capture_output=True, text=True, timeout=20, env=TOOL_ENV)
+        if p.returncode != 0:
+            err = (p.stderr or p.stdout or "invalid AmneziaWG config").strip().splitlines()[-1]
+            return None, err
+        return json.loads(p.stdout), ""
+    except Exception as e:
+        return None, str(e)
+
+
+RENAME_RE = re.compile(r"^[^|#\x00-\x1f]{1,60}$")
+
+
+def link_rename(link, name):
+    """The same share link with another remark (the node's name): vmess keeps it in "ps" of its base64 JSON, the rest after #."""
+    if not RENAME_RE.match(name):
+        return None
+    if link.startswith("vmess://"):
+        body = link[8:].split("#", 1)[0].replace("-", "+").replace("_", "/")
+        try:
+            j = json.loads(base64.b64decode(body + "=" * (-len(body) % 4)))
+        except Exception:
+            return None
+        j["ps"] = name
+        return "vmess://" + base64.b64encode(json.dumps(j, ensure_ascii=False).encode()).decode()
+    return link.split("#", 1)[0] + "#" + quote(name, safe="")
+
+
+def rename_refs(old, new):
+    """A renamed manual node keeps its tunnels, exit country and history: every stored use of its tag moves to the new one
+    (nodes, groups and the xray config follow with the next build)."""
+    m = {"Manual|%s|" % old: "Manual|%s|" % new, "Manual|%s" % old: "Manual|%s" % new}
+
+    def sub(v):
+        if isinstance(v, str):
+            return m.get(v, v)
+        if isinstance(v, list):
+            return [sub(x) for x in v]
+        if isinstance(v, dict):
+            return {m.get(k, k): sub(x) for k, x in v.items()}
+        return v
+    for path in (E + "/tunnels.json", S + "/countries.json", S + "/exits.json"):
+        d = load(path, None)
+        if d is not None and sub(d) != d:
+            if path.endswith("tunnels.json"):
+                CTRL["repick"].update(t for t in d if sub(d[t]) != d[t])
+            save_json(path, sub(d))
+    try:
+        with hist_db() as db:
+            for a, b in m.items():
+                for t in ("sample", "test"):
+                    db.execute("UPDATE OR REPLACE %s SET key = ? WHERE key = ?" % t, (b, a))
+    except sqlite3.Error:
+        pass
+
+
+def socks_link(sk):
+    """{name, address, port, user?, pass?}: any SOCKS5 proxy by its fields -> (socks:// link, error)."""
+    name, host, user, pw = (str(sk.get(k) or "").strip() for k in ("name", "address", "user", "pass"))
+    port = int(sk.get("port") or 0) if str(sk.get("port") or "").isdigit() else 0
+    if not RENAME_RE.match(name) or not HOST_RE.match(host) or not 0 < port < 65536 \
+            or (user or pw) and not (CRED_RE.match(user) and CRED_RE.match(pw)):
+        return None, "socks: name (1-60 characters without | or #), address, port 1-65535, user and pass without spaces"
+    if host == "localhost" or host.startswith("127."):   # nodes are dialed from a network card, which cannot reach the loopback
+        return None, "socks: for a proxy on the tunnel server itself use its LAN address %s" % NET["lan"]["ip"]
+    ui = (base64.b64encode(("%s:%s" % (user, pw)).encode()).decode() + "@") if user else ""
+    return "socks://%s%s:%d#%s" % (ui, host, port, quote(name, safe="")), ""
+
+
+def manual_edit(action, b):
+    if action == "rename":   # {id, name}: the same link under another name, saved like an edit
+        cur = next((m for m in manual_list() if m["id"] == b.get("id")), None)
+        if not cur:
+            return 404, {"ok": False, "error": "unknown manual node"}
+        link = link_rename(cur["link"], str(b.get("name") or "").strip())
+        if not link:
+            return 400, {"ok": False, "error": "name: 1-60 characters without | or #"}
+        action, b = "edit", {"id": cur["id"], "link": link}
+    with FILE_LOCK:
+        lst = manual_list()
+        if action in ("add", "edit"):   # edit {id, link}: the node form changes a manual node, its name stays
+            cur = next((m for m in lst if m["id"] == b.get("id")), None) if action == "edit" else None
+            if action == "edit" and not cur:
+                return 404, {"ok": False, "error": "unknown manual node"}
+            link = str(b.get("link", "")).strip()
+            if isinstance(b.get("socks"), dict):   # a socks proxy by its fields, kept as a socks:// link
+                link, err = socks_link(b["socks"])
+                if err:
+                    return 400, {"ok": False, "error": err}
+            if is_awg_input(link):
+                raw_was_conf = not link.startswith("vpn://")
+                line_arg = str(b.get("line") or "").strip() if "line" in b else None
+                info, err = awg_check(link, line_arg)
+                if err:
+                    return 400, {"ok": False, "error": "AmneziaWG: " + err}
+                link = info["link"]
+                if cur and (raw_was_conf or "#" not in str(b.get("link", ""))):
+                    link = link_rename(link, cur["name"]) or link
+                if not LINK_RE.match(link):
+                    return 400, {"ok": False, "error": "AmneziaWG link is too long"}
+                ob = link_outbound(link)
+                if not ob:
+                    return 400, {"ok": False, "error": "failed to parse AmneziaWG link"}
+            else:
+                if not LINK_RE.match(link):
+                    return 400, {"ok": False, "error": "link must be vless:// vmess:// trojan:// ss:// hysteria2:// wireguard:// socks:// vpn://"}
+                ob = link_outbound(link)
+                if not ob:
+                    return 400, {"ok": False, "error": "this link is not supported (transport or format)"}
+                err = xray_check(ob)
+                if err:
+                    return 400, {"ok": False, "error": "xray refuses this node: " + err}
+            name = ob["tag"].split("|", 1)[1]
+            if any(m["link"] == link for m in lst if m is not cur):
+                return 400, {"ok": False, "error": "this link is already added"}
+            if any(m["name"] == name for m in lst if m is not cur):
+                return 400, {"ok": False, "error": "a manual node with this name exists"}
+            renamed = cur and name != cur["name"] and cur["name"]
+            if renamed and (lock_held() or (JOB["p"] and JOB["p"].poll() is None)):   # v2ray-update writes countries/exits
+                return 409, {"ok": False, "error": "an update is running; rename the node when it has finished"}
+            if cur:
+                cur["link"], cur["name"] = link, name
+                if renamed:
+                    rename_refs(renamed, name)
+            else:
+                lst.append({"id": "m%d" % (max([int(m["id"][1:]) for m in lst] + [0]) + 1), "link": link, "name": name})
+        elif action == "delete":
+            n = len(lst)
+            lst = [m for m in lst if m["id"] != b.get("id")]
+            if len(lst) == n:
+                return 404, {"ok": False, "error": "unknown manual node"}
+        save_json(E + "/manual.json", lst)
+    return 200, {"ok": True, "note": "saved; press Fetch or Apply to use it"}
+
+
+def nodes():
+    """Every node of the merged list with its country, live state, last TCP ping and exit IP per line."""
+    allnodes = load(S + "/nodes.json", [])
+    known = load(S + "/countries.json", {})
+    cfg = load(X + "/config.json", {})
+    outs = {o.get("tag", "") for o in cfg.get("outbounds", [])}   # only nodes of tunnels in service have outbounds
+    try:
+        with urllib.request.urlopen(METRICS, timeout=4) as r:
+            obs = json.load(r).get("observatory", {})
+    except Exception:
+        obs = {}
+    exits = {}
+    for e in load(S + "/exits.json", []):
+        exits.setdefault(e["tag"], {})[LINES.get(str(e["line"]), "")] = {"ip": e.get("ip", ""), "loc": e.get("loc", "")}
+    tc = {n["name"] + "|" + n["source"]: n for n in (_TC["data"] or {}).get("nodes", [])}
+    manual = {m["name"]: m["id"] for m in manual_list()}
+    res = []
+    for o in allnodes:
+        tag = o["tag"]
+        base = tag.rstrip("|")
+        source, name = base.split("|", 1)
+        s = o.get("settings", {}) if isinstance(o.get("settings"), dict) else {}
+        st = o.get("streamSettings", {}) if isinstance(o.get("streamSettings"), dict) else {}
+        t = tc.get(name + "|" + source, {})
+        awg = o.get("_awg") if isinstance(o.get("_awg"), dict) else None
+        if awg:
+            ver = awg.get("version") or 3
+            ol = awg.get("only_line")
+            proto = "amneziawg"
+            net = "udp"
+            sec = ("awg%s" % ver) + ("" if ol is None else ("/" + LINES.get(str(ol), "")))
+            host, port = awg.get("host", ""), int(awg.get("port") or 0)
+        else:
+            proto = o.get("protocol", "")
+            net = st.get("method", "")
+            sec = st.get("security", "none")
+            host = s.get("address", "") if s.get("port") else (s.get("peers") or [{}])[0].get("endpoint", "")
+            port = s.get("port", 0)
+        res.append({"tag": tag, "source": source, "name": name, "proto": proto,
+                    "net": net, "sec": sec, "only_line": LINES.get(str(awg.get("only_line"))) if awg else None,
+                    "host": host, "port": port,   # wireguard: peer endpoint
+                    "country": known.get(tag, {}).get("loc", ""), "country_time": known.get(tag, {}).get("time", ""),
+                    "exit": exits.get(tag, {}), "applied": any("e%s|%s" % (i, tag) in outs for i in LINES),
+                    # None: not watched on that modem (no outbound there)
+                    "alive": {l: bool(obs.get("e%s|%s" % (i, tag), {}).get("alive")) if "e%s|%s" % (i, tag) in outs else None for i, l in LINES.items()},
+                    "delay": {l: obs.get("e%s|%s" % (i, tag), {}).get("delay") for i, l in LINES.items()},
+                    "tcp": {l: t.get(l) for l in LINES.values()} if t else None,
+                    "manual": manual.get(name) if source == "Manual" else None})
+    res.sort(key=lambda n: (n["country"] == "", n["country"], n["source"], n["name"]))
+    return {"ok": True, "tcp_time": (_TC["data"] or {}).get("t"), "nodes": res}
+
+
+# ---------- test and stability history ----------
+# sample: hourly counts per key and line (n samples, up of them alive, ms = sum of the delays of the alive ones).
+# A node's key is its tag, line = a line id, sampled from the observatory; a tunnel's key is "t:<id>", line
+# <line id> = one of its own nodes was alive on that modem, line "" = the tunnel had a live node at all (any modem,
+# backups included). test: every manual test.
+HIST_DB = S + "/history.db"
+HIST_DAYS, SAMPLE_S = 30, 60
+HIST = {"last": 0}
+
+
+@contextlib.contextmanager
+def hist_db():
+    with contextlib.closing(sqlite3.connect(HIST_DB, timeout=10)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS sample(h INTEGER, key TEXT, line TEXT, n INTEGER, up INTEGER, ms INTEGER, PRIMARY KEY(key, line, h))")
+        db.execute("CREATE TABLE IF NOT EXISTS test(t INTEGER, key TEXT, line TEXT, ok INTEGER, ms INTEGER, mbps REAL, loc TEXT, err TEXT DEFAULT '')")
+        cols = {r[1] for r in db.execute("PRAGMA table_info(test)")}
+        if "err" not in cols:
+            db.execute("ALTER TABLE test ADD COLUMN err TEXT DEFAULT ''")
+        yield db
+
+
+def hist_test(rows):
+    """rows: [(key, line, probe_one result)]"""
+    now = int(time.time())
+    try:
+        with hist_db() as db:
+            db.executemany("INSERT INTO test(t, key, line, ok, ms, mbps, loc, err) VALUES (?,?,?,?,?,?,?,?)",
+                           [(now, k, l, int(r["ok"]), r.get("ms"), r.get("mbps"), r.get("loc", ""), r.get("err", "")) for k, l, r in rows])
+    except sqlite3.Error as e:
+        print("history: %s" % e, file=sys.stderr)
+
+
+def hist_sample():
+    """Called by the watcher: once a minute. A line with no live node at all (modem or xray down) is not counted,
+    so the numbers tell about the node, not about the line."""
+    now = int(time.time())
+    if now - HIST["last"] < SAMPLE_S:
+        return
+    obs = observatory()
+    if not obs:
+        return
+    HIST["last"], hour = now, now // 3600
+    rows = []
+    groups = load(X + "/groups.json", {})
+    on = [(tid, st) for tid, st in list(CTRL["state"].items()) if not st.get("off")]
+    for i, line in LINES.items():
+        mine = [(t[3:], o) for t, o in obs.items() if t.startswith("e%s|" % i)]
+        if any(o.get("alive") for _, o in mine):
+            rows += [(hour, k, line, 1, int(bool(o.get("alive"))), (o.get("delay") or 0) if o.get("alive") else 0) for k, o in mine]
+            for tid, _ in on:
+                g = groups.get(tid, {})
+                if g.get("own") and not g.get("chain"):   # a chain has no modem of its own
+                    ds = [o.get("delay") or 0 for o in (obs.get("e%s|%s" % (i, t), {}) for t in g["own"]) if o.get("alive")]
+                    rows.append((hour, "t:" + tid, line, 1, int(bool(ds)), min(ds, default=0)))
+    for tid, st in on:
+        g, delay = st.get("group"), obs.get(st.get("tag"), {}).get("delay") or 0
+        rows.append((hour, "t:" + tid, "", 1, int(bool(g)), delay if g else 0))
+    with hist_db() as db:
+        db.executemany("INSERT INTO sample VALUES (?,?,?,?,?,?) ON CONFLICT(key, line, h) DO UPDATE SET "
+                       "n = n + excluded.n, up = up + excluded.up, ms = ms + excluded.ms", rows)
+        db.execute("DELETE FROM sample WHERE h < ?", (hour - HIST_DAYS * 24,))
+        db.execute("DELETE FROM test WHERE t < ?", (now - HIST_DAYS * 86400,))
+
+
+def hist_stats(query):
+    """GET /stats?days=1|7|30 -> stats {key: {line: {n, up, ms}}}, last {key: {line: newest manual test}}, and t24 {t:<id>: [[t, n, up, ms], ...]}."""
+    days = parse_qs(query).get("days", ["7"])[0]
+    days = int(days) if days in ("1", "7", "30") else 7
+    now_h = int(time.time()) // 3600
+    stats, last, t24 = {}, {}, {}
+    with hist_db() as db:
+        for k, l, n, up, ms in db.execute("SELECT key, line, sum(n), sum(up), sum(ms) FROM sample WHERE h > ? GROUP BY key, line",
+                                          (now_h - days * 24,)):
+            stats.setdefault(k, {})[l] = {"n": n, "up": up, "ms": ms // up if up else None}
+        # sqlite: with max(t) the other columns come from that row
+        for k, l, t, ok, ms, mbps, loc, err in db.execute("SELECT key, line, max(t), ok, ms, mbps, loc, err FROM test GROUP BY key, line"):
+            last.setdefault(k, {})[l] = {"t": t, "ok": bool(ok), "ms": ms, "mbps": mbps, "loc": loc, **({"err": err} if err else {})}
+        for k, h, n, up, ms in db.execute(
+            "SELECT key, h, n, up, ms FROM sample WHERE key LIKE 't:%' AND line = '' AND h > ? ORDER BY h",
+            (now_h - 24,),
+        ):
+            t24.setdefault(k, []).append([h * 3600, n, up, ms // up if up else None])
+    return {"ok": True, "days": days, "stats": stats, "last": last, "t24": t24}
+
+
+def hist_one(query):
+    """GET /history?key=<node tag or t:<id>> -> hourly samples and the manual tests (newest first, 30 days) of one node or tunnel."""
+    key = parse_qs(query).get("key", [""])[0]
+    with hist_db() as db:
+        hours = [{"t": h * 3600, "line": l, "n": n, "up": up, "ms": ms // up if up else None} for h, l, n, up, ms in
+                 db.execute("SELECT h, line, n, up, ms FROM sample WHERE key = ? ORDER BY h", (key,))]
+        tests = [{"t": t, "line": l, "ok": bool(ok), "ms": ms, "loc": loc, **({} if mbps is None else {"mbps": mbps}), **({"err": err} if err else {})} for t, l, ok, ms, mbps, loc, err in
+                 db.execute("SELECT t, line, ok, ms, mbps, loc, err FROM test WHERE key = ? ORDER BY t DESC LIMIT 1000", (key,))]
+    return {"ok": True, "hours": hours, "tests": tests}
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+SPEED_URL = "https://speed.cloudflare.com/__down?bytes=25000000"
+
+
+def _curl_err(rc, stderr=""):
+    """Classify a failed curl probe into a short reason code for the UI."""
+    s = (stderr or "").lower()
+    if rc == 28 or "timed out" in s or "timeout" in s:
+        return "timeout"
+    if rc in (35, 51, 58, 59, 60, 66, 77, 80, 83, 90, 91) or "ssl" in s or "tls" in s or "certificate" in s:
+        return "tls"
+    if rc in (5, 6, 7, 97) or "socks" in s or "refused" in s or "resolve" in s or "connect" in s:
+        return "conn"
+    if rc in (52, 55, 56) or "reset" in s or "empty reply" in s:
+        return "reset"
+    return "fail"
+
+
+def probe_one(port, speed=False):
+    """Exit ip/country (Cloudflare trace over https) and latency (generate_204 over http) through one socks proxy
+    (a local port number or a full socks5h:// URL); speed=True also downloads up to 25 MB for 12 s (Mbit/s)."""
+    proxy = port if isinstance(port, str) else "socks5h://127.0.0.1:%d" % port
+
+    def curl(url, fmt, m=10):
+        p = subprocess.run(["curl", "-sS", "-m", str(m), "--connect-timeout", "6", "-x", proxy, "-o", "-" if "trace" in url else "/dev/null",
+                            "-w", fmt, url], capture_output=True, text=True, timeout=m + 5)
+        return p.stdout, p.returncode, p.stderr
+    try:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f1 = ex.submit(curl, "https://www.cloudflare.com/cdn-cgi/trace", "\n%{time_total}")
+            f2 = ex.submit(curl, "http://www.gstatic.com/generate_204", "%{time_total}")
+            (a, rc1, err1), (b, _, _) = f1.result(), f2.result()
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "ip": "", "loc": "", "err": "timeout"}
+    except Exception:
+        return {"ok": False, "ip": "", "loc": "", "err": "fail"}
+    ip = re.search(r"^ip=(.+)$", a, re.M)
+    loc = re.search(r"^loc=(.+)$", a, re.M)
+    ms = re.match(r"^(\d+)\.(\d{3})", b.strip())
+    r = {"ok": bool(ip), "ip": ip.group(1) if ip else "", "loc": loc.group(1) if loc else ""}
+    if not ip:
+        r["err"] = "reply" if rc1 == 0 else _curl_err(rc1, err1)
+    if ip and ms:
+        r["ms"] = int(ms.group(1)) * 1000 + int(ms.group(2))
+    if ip and speed:
+        try:
+            out, rc, _ = curl(SPEED_URL, "%{size_download} %{time_total}", 12)
+            size, secs = out.split()
+            r["mbps"] = round(float(size) * 8 / max(float(secs), 0.001) / 1e6, 1) if rc == 0 else None
+            if r["mbps"] is not None:
+                r["mb"] = round(float(size) / 1e6, 1)
+        except Exception:
+            r["mbps"] = None
+    return r
+
+
+def test_nodes(items, speed=False):
+    """items: [(key, outbound)]. One temporary xray, a socks port per node and line.
+    AmneziaWG (_awg) nodes are probed via their live mihomo loopback ports or temporary awg-bridge.
+    Nothing touches the running service. Returns {key: {line id: {...}}}."""
+    if not TEST_LOCK.acquire(blocking=False):
+        return None
+    try:
+        res = {}
+        dead = lambda ol: {l: {"ok": False, "ip": "", "loc": "", "ms": None} for n, l in LINES.items() if ol is None or n == str(ol)}
+        awg_items = [(k, ob) for k, ob in items if isinstance(ob.get("_awg"), dict)]
+        xray_items = [(k, ob) for k, ob in items if not isinstance(ob.get("_awg"), dict)]
+
+        for key, ob in awg_items:
+            awg = ob["_awg"]
+            ol = awg.get("only_line")
+            live = {l: awg["p" + n] for n, l in LINES.items() if awg.get("p" + n) and (ol is None or n == str(ol)) and _listening(awg["p" + n])}
+            if live:
+                res[key] = {l: probe_one(p, speed) for l, p in live.items()}
+            else:
+                cmd = AWG + ["test"] + (["--speed"] if speed else [])
+                try:
+                    p = subprocess.run(cmd, input=awg.get("link", ""), capture_output=True, text=True, timeout=60,
+                                       env=TOOL_ENV)
+                    res[key] = json.loads(p.stdout) if p.returncode == 0 else dead(ol)
+                except Exception:
+                    res[key] = dead(ol)
+
+        if not xray_items:
+            return res
+
+        inbounds, outbounds, rules, ports = [], [{"tag": "block", "protocol": "blackhole"}], [], {}
+        for k, (key, ob) in enumerate(xray_items):
+            for i, line in ((int(n), l) for n, l in LINES.items()):
+                port = free_port()
+                ports[(key, line)] = port
+                o = json.loads(json.dumps(ob))
+                o["tag"] = "e%d_%d" % (i, k)
+                dev = NET["lan"]["dev"] if is_lan(ob) else line_dev(line)
+                o["streamSettings"] = dict(o.get("streamSettings", {}), sockopt={"interface": dev, "domainStrategy": "UseIPv4"})
+                inbounds.append({"tag": "p%d_%d" % (i, k), "listen": "127.0.0.1", "port": port, "protocol": "socks"})
+                outbounds.append(o)
+                rules.append({"inboundTag": ["p%d_%d" % (i, k)], "outboundTag": o["tag"]})
+        cfg = {"log": {"loglevel": "none"}, "inbounds": inbounds, "outbounds": outbounds, "routing": {"rules": rules}}
+        os.makedirs("/run/v2ray-api", mode=0o700, exist_ok=True)
+        path = "/run/v2ray-api/test-%d.json" % os.getpid()
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(cfg, f)
+        p = subprocess.Popen([XRAY, "run", "-c", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(30):
+                time.sleep(0.2)
+                if all(_listening(pt) for pt in ports.values()) or p.poll() is not None:
+                    break
+            with ThreadPoolExecutor(max_workers=12) as ex:
+                futs = {k: ex.submit(probe_one, pt, speed) for k, pt in ports.items()}
+                for (key, line), f in futs.items():
+                    res.setdefault(key, {})[line] = f.result()
+            return res
+        finally:
+            p.terminate()
+            try:
+                p.wait(5)
+            except Exception:
+                p.kill()
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    finally:
+        TEST_LOCK.release()
+
+
+def _listening(port):
+    s = socket.socket()
+    s.settimeout(0.3)
+    try:
+        s.connect(("127.0.0.1", port))
+        return True
+    except Exception:
+        return False
+    finally:
+        s.close()
+
+
+def node_test(b):
+    """POST /node/test {tags: [...], tunnel?} (nodes of the merged list; tunnel: also keep the result in that tunnel's
+    history) or {link: "vless://..."} or {socks: {address, port, user?, pass?}} (a node not added yet)."""
+    items = []
+    if isinstance(b.get("socks"), dict):
+        link, err = socks_link(dict(b["socks"], name="test"))
+        if err:
+            return 400, {"ok": False, "error": err}
+        b = dict(b, link=link)
+    if b.get("link"):
+        link = str(b["link"]).strip()
+        if is_awg_input(link):
+            line_arg = str(b.get("line") or "").strip() if "line" in b else None
+            info, err = awg_check(link, line_arg)
+            if err:
+                return 400, {"ok": False, "error": "AmneziaWG: " + err}
+            ob = link_outbound(info["link"])
+        else:
+            ob = LINK_RE.match(link) and link_outbound(link)
+        if not ob:
+            return 400, {"ok": False, "error": "unsupported link"}
+        items = [("link", ob)]
+    else:
+        tags = b.get("tags")
+        if not isinstance(tags, list) or not 0 < len(tags) <= (1 if b.get("speed") else 12):
+            return 400, {"ok": False, "error": "tags: 1 to 12 node tags (speed test: one)"}
+        by = {o["tag"]: o for o in load(S + "/nodes.json", [])}
+        for t in tags:
+            if t not in by:
+                return 404, {"ok": False, "error": "unknown node"}
+            items.append((t, by[t]))
+    res = test_nodes(items, bool(b.get("speed")))
+    if res is None:
+        return 409, {"ok": False, "error": "another test is running"}
+    rows = [(key, line, r) for key, by_line in res.items() if key != "link" for line, r in by_line.items()]
+    tid = str(b.get("tunnel") or "")
+    if tid in load(E + "/ports.json", {}):
+        rows += [("t:" + tid, line, r) for _, line, r in rows]
+    hist_test(rows)
+    # A measured exit country is kept like the 6-hourly probe of v2ray-update does (countries.json), so a node added
+    # since the last run gets its country now; it joins country tunnels at the next build, as before.
+    found = {}
+    for key, r in res.items():
+        hit = next((r[l] for l in LINES.values() if r.get(l, {}).get("ok") and r[l].get("loc")), None)
+        if key != "link" and hit:
+            found[key] = {"loc": hit["loc"], "ip": hit.get("ip", ""), "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    if found:
+        known = load(S + "/countries.json", {})
+        known.update(found)
+        save_json(S + "/countries.json", known)
+    return 200, {"ok": True, "results": res}
+
+
+def node_link(tag):
+    """Share link of a node (written by links2xray.pl at the last fetch), for the panel's copy button."""
+    base = tag[:-1] if tag.endswith("|") else tag
+    src = base.split("|", 1)[0]
+    if not NAME_RE.match(src):
+        return 400, {"ok": False, "error": "bad tag"}
+    link = load(S + "/links.%s.json" % src, {}).get(base)
+    if not link:
+        return 404, {"ok": False, "error": "no link stored for this node (it comes with the next fetch)"}
+    return 200, {"ok": True, "link": link}
+
+
+def tunnel_test(b):
+    """POST /tunnel/test {id, speed?}: a real request through the tunnel's own socks port (what the router gets)."""
+    tid = str(b.get("id", ""))
+    ports, acc = load(E + "/ports.json", {}), load(E + "/listeners.json", {})
+    if tid not in ports or tid not in acc:
+        return 404, {"ok": False, "error": "unknown tunnel"}
+    if not TEST_LOCK.acquire(blocking=False):
+        return 409, {"ok": False, "error": "another test is running"}
+    try:
+        a = acc[tid]
+        r = probe_one("socks5h://%s:%s@%s:%d" % (a["user"], a["pass"], BIND[0], ports[tid]), bool(b.get("speed")))
+    finally:
+        TEST_LOCK.release()
+    hist_test([("t:" + tid, "", r)])
+    st = CTRL["state"].get(tid, {})
+    r["node"] = st.get("tag")
+    return 200, {"ok": True, "result": r}
+
+
+# Server tests of the router tab: a list the user keeps in the panel, [{id, name, type, host, port, path, n}].
+SRVTESTS = E + "/srvtests.json"
+SRV_TYPES = ("tcp", "sql", "http", "https")
+SRV_PATH_RE = re.compile(r"^/[!-~]{0,500}$")
+# TDS PRELOGIN (VERSION + ENCRYPTION=not supported): SQL Server answers it before any login, so one reply proves the whole
+# chain (modem -> relay, if any -> SQL Server) without a password.
+PRELOGIN = bytes([0x12, 1, 0, 26, 0, 0, 1, 0, 0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xFF, 0, 0, 0, 0, 0, 0, 2])
+
+
+def _ping(dev, ip, n=30):
+    out = subprocess.run(["ping", "-n", "-q", "-c", str(n), "-i", "0.5", "-W", "2", "-I", dev, ip],
+                         capture_output=True, text=True, timeout=n + 15).stdout
+    loss = re.search(r"([\d.]+)% packet loss", out)
+    rtt = re.search(r"= ([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+) ms", out)
+    return {"loss": float(loss.group(1)) if loss else 100.0,
+            "avg": round(float(rtt.group(2))) if rtt else None, "max": round(float(rtt.group(3))) if rtt else None,
+            "jitter": round(float(rtt.group(4))) if rtt else None}
+
+
+def _mtu(dev, ip):
+    """Largest packet (IP bytes) that passes with DF set, 1228..1500 (each size tried twice so one lost ping does not count)."""
+    ok = lambda s: any(subprocess.run(["ping", "-n", "-c", "1", "-W", "1", "-M", "do", "-s", str(s), "-I", dev, ip],
+                                      capture_output=True, timeout=5).returncode == 0 for _ in range(2))
+    lo, hi = 1200, 1472
+    if not ok(lo):
+        return None
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        lo, hi = (mid, hi) if ok(mid) else (lo, mid - 1)
+    return lo + 28
+
+
+def _http(dev, ip, t):
+    """One HTTP(S) request: {conn, ok (ms)} or {err}. 2xx and 3xx are good answers."""
+    url = "%s://%s:%d%s" % (t["type"], t["host"], t["port"], t["path"])
+    out = subprocess.run(["curl", "-s", "-o", "/dev/null", "--interface", dev, "--resolve", "%s:%d:%s" % (t["host"], t["port"], ip), "--connect-timeout", "5",
+                          "-m", "10", "-w", "%{http_code} %{time_connect} %{time_total}", url], capture_output=True, text=True, timeout=15).stdout.split()
+    code, conn, total = int(out[0]), float(out[1]), float(out[2])
+    if 200 <= code < 400:
+        return {"ok": round(total * 1000)}
+    return {"err": "http %d" % code if code else "no answer" if conn else "timeout"}
+
+
+def _socket(dev, ip, t):
+    """One TCP connection; type sql then waits for the PRELOGIN answer of SQL Server: {ok (ms)} or {err}."""
+    t0 = time.monotonic()
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    conn = False
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
+        s.settimeout(5)
+        s.connect((ip, t["port"]))
+        conn = True
+        if t["type"] == "sql":
+            s.sendall(PRELOGIN)
+            head = s.recv(8)
+            if len(head) < 8 or head[0] != 4:
+                return {"err": "closed" if not head else "bad reply"}
+        return {"ok": round((time.monotonic() - t0) * 1000)}
+    except socket.timeout:
+        return {"err": "no answer" if conn else "timeout"}   # connected but silent / no SYN-ACK in 5 s
+    except OSError as e:
+        return {"err": "reset" if e.errno in (104, 111) else (e.strerror or "error")}
+    finally:
+        s.close()
+
+
+def _probes(dev, ip, t):
+    """t["n"] fresh connections, one started every second (a dead line does not make the test longer). With each one a plain
+    TCP connect to port 443 of the same server: tells a port problem from a path problem."""
+    def one(i):
+        time.sleep(i)
+        return (_http if t["type"].startswith("http") else _socket)(dev, ip, t), t["port"] != 443 and _conn(ip, 443, dev, 5) is not None
+    with ThreadPoolExecutor(max_workers=t["n"]) as ex:
+        res, alt = zip(*ex.map(one, range(t["n"])))
+    good = [r["ok"] for r in res if "ok" in r]
+    errs = {}
+    for r in res:
+        if "err" in r:
+            errs[r["err"]] = errs.get(r["err"], 0) + 1
+    return {"n": t["n"], "ok": len(good), "avg": round(sum(good) / len(good)) if good else None, "max": max(good) if good else None, "errs": errs,
+            "ok443": sum(alt) if t["port"] != 443 else None}
+
+
+def _speed(dev):
+    """Line speed of the modem (Cloudflare, not the tested server): download for up to 8 s, upload 3 MB for up to 15 s, Mbit/s."""
+    def curl(args, fmt, m):
+        try:
+            a, b = subprocess.run(["curl", "-s", "-o", "/dev/null", "--interface", dev, "--connect-timeout", "6", "-m", str(m), "-w", fmt] + args,
+                                  capture_output=True, text=True, timeout=m + 5).stdout.split()
+            return round(float(a) * 8 / max(float(b), 0.001) / 1e6, 2)
+        except Exception:
+            return None
+    down = curl([SPEED_URL], "%{size_download} %{time_total}", 8)
+    up = curl(["-X", "POST", "-H", "Content-Type: application/octet-stream", "--data-binary", "@/run/v2ray-api/up.bin",
+               "https://speed.cloudflare.com/__up"], "%{size_upload} %{time_total}", 15)
+    return {"down": down, "up": up}
+
+
+def srvtest_clean(b):
+    """One server test from the panel or a backup file, checked; ValueError says what is wrong."""
+    t = {"id": str(b.get("id") or ""), "name": str(b.get("name") or "").strip(), "type": b.get("type"), "host": str(b.get("host") or "").strip(),
+         "port": b.get("port"), "path": str(b.get("path") or "/").strip(), "n": b.get("n")}
+    if not 0 < len(t["name"]) <= 40 or not t["name"].isprintable():
+        raise ValueError("name: 1 to 40 characters")
+    if t["type"] not in SRV_TYPES:
+        raise ValueError("type: " + " | ".join(SRV_TYPES))
+    if not HOST_RE.match(t["host"]) or t["host"].startswith("-"):   # a leading - would be an option of ping
+        raise ValueError("host: a name or an IPv4 address")
+    if type(t["port"]) is not int or not 0 < t["port"] < 65536:
+        raise ValueError("port: 1 to 65535")
+    if type(t["n"]) is not int or not 1 <= t["n"] <= 30:
+        raise ValueError("count: 1 to 30")
+    if not t["type"].startswith("http"):
+        t["path"] = ""
+    elif not SRV_PATH_RE.match(t["path"]):
+        raise ValueError("path must start with /")
+    return t
+
+
+def srvtest_get():
+    return {"ok": True, "tests": load(SRVTESTS, []), "runs": load(S + "/srvtest.json", [])}
+
+
+def srvtest_edit(action, b):
+    """POST /srvtest/save {id (empty = new), name, type, host, port, path, n}, POST /srvtest/delete {id} (its results go too)."""
+    with FILE_LOCK:
+        lst = load(SRVTESTS, [])
+        i = next((i for i, t in enumerate(lst) if t["id"] == b.get("id")), None)
+        if i is None and (b.get("id") or action == "delete"):
+            return 404, {"ok": False, "error": "unknown server test"}
+        if action == "delete":
+            save_json(S + "/srvtest.json", [r for r in load(S + "/srvtest.json", []) if r.get("test") != b["id"]])
+            del lst[i]
+        else:
+            try:
+                t = srvtest_clean(b)
+            except ValueError as e:
+                return 400, {"ok": False, "error": str(e)}
+            if i is None:
+                if len(lst) >= 20:
+                    return 400, {"ok": False, "error": "at most 20 server tests"}
+                t["id"] = "t%d" % (max([int(x["id"][1:]) for x in lst], default=0) + 1)
+                lst.append(t)
+            else:
+                lst[i] = t
+        save_json(SRVTESTS, lst)
+    return 200, srvtest_get()
+
+
+def srv_test(b):
+    """POST /srvtest {id}: path of every modem to the server of this test (ping loss/jitter, path MTU, n connections,
+    line speed), the modems at once, about a minute. The last 20 runs of each test are kept."""
+    t = next((x for x in load(SRVTESTS, []) if x["id"] == b.get("id")), None)
+    if not t:
+        return 404, {"ok": False, "error": "unknown server test"}
+    try:
+        ip = socket.gethostbyname(t["host"])
+    except OSError:
+        return 502, {"ok": False, "error": "no address for " + t["host"]}
+    if not TEST_LOCK.acquire(blocking=False):
+        return 409, {"ok": False, "error": "another test is running"}
+    try:
+        os.makedirs("/run/v2ray-api", mode=0o700, exist_ok=True)
+        with open("/run/v2ray-api/up.bin", "wb") as f:
+            f.write(os.urandom(3_000_000))
+
+        def line(dev):
+            with ThreadPoolExecutor(max_workers=3) as ex:   # ping, MTU and connections together; the speed test after them (it fills the line)
+                fp, fm, fr = ex.submit(_ping, dev, ip), ex.submit(_mtu, dev, ip), ex.submit(_probes, dev, ip, t)
+                r = {"ping": fp.result(), "mtu": fm.result(), "relay": fr.result()}
+            r["speed"] = _speed(dev)
+            return r
+        with ThreadPoolExecutor(max_workers=netcfg.MAX_LINES) as ex:
+            fs = {l: ex.submit(line, line_dev(l)) for l in LINES.values()}
+            run = {"t": int(time.time()), "test": t["id"], **{l: f.result() for l, f in fs.items()}}
+    finally:
+        TEST_LOCK.release()
+        with contextlib.suppress(OSError):
+            os.unlink("/run/v2ray-api/up.bin")
+    with FILE_LOCK:
+        hist = load(S + "/srvtest.json", [])
+        mine = [r for r in hist if r.get("test") == t["id"]]
+        save_json(S + "/srvtest.json", [run] + mine[:19] + [r for r in hist if r.get("test") != t["id"]])
+    return 200, srvtest_get()
+
+
+def lock_held():
+    import fcntl
+    try:
+        with open(os.environ.get("V2_LOCK", "/run/v2ray-update.lock"), "a") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(f, fcntl.LOCK_UN)
+                return False
+            except OSError:
+                return True
+    except OSError:
+        return False
+
+
+JOB = {"p": None, "mode": "", "t": 0, "done": True}
+JOB_LOG = S + "/update.log"
+JOB_ARGS = {"fetch": ["--fetch"], "subs": ["--subs"], "quick": ["--quick"], "manual": ["--quick", "Manual"], "apply": []}   # manual: no subscription is fetched
+TAG_RE = re.compile(r"^v\d+(\.\d+){1,3}$")
+
+
+def core_via(b):
+    """Download path of the core update: "direct" or a tunnel id of ports.json (through that tunnel's socks port)."""
+    v = str(b.get("via", "direct"))
+    if v != "direct" and v not in load(E + "/ports.json", {}):
+        raise ValueError("via: direct or a tunnel id")
+    return v
+
+
+def job_start(b):
+    mode = str(b.get("mode", ""))
+    if mode in JOB_ARGS:
+        cmd = [UPDATE] + JOB_ARGS[mode]
+    elif mode == "core_install":                  # xray core update (v2ray-core), same job log and lock
+        tag = str(b.get("tag", ""))
+        if not TAG_RE.match(tag):
+            raise ValueError("tag: v<version>")
+        cmd = [CORE, "install", tag, core_via(b)]
+    elif mode == "core_rollback":
+        cmd = [CORE, "rollback"]
+    elif mode == "sub":   # one subscription: fetch it, probe its new nodes, build (--quick <name>); a name that was just
+        # deleted or switched off fetches nothing, its list is dropped and the config rebuilt without it
+        name = str(b.get("name", ""))
+        if not NAME_RE.match(name):
+            return 400, {"ok": False, "error": "name: a subscription name"}
+        cmd = [UPDATE, "--quick", name]
+    else:
+        return 400, {"ok": False, "error": "mode: fetch | subs | quick | manual | sub | apply | core_install | core_rollback"}
+    if lock_held() or (JOB["p"] and JOB["p"].poll() is None):
+        return 409, {"ok": False, "error": "an update is already running"}
+    logf = open(JOB_LOG, "w")
+    JOB.update(p=subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True),
+               mode=mode, sub=b.get("name", "") if mode == "sub" else "", t=int(time.time()), done=False, v0=core_ver(XRAY))
+    logf.close()
+    return 200, {"ok": True, "mode": mode}
+
+
+_CV = {}
+
+
+def core_ver(path):
+    """Version of an xray binary, cached by its mtime (None if it does not exist)."""
+    try:
+        m = os.path.getmtime(path)
+    except OSError:
+        return None
+    if _CV.get(path, (None,))[0] != m:
+        try:
+            out = subprocess.run([path, "version"], capture_output=True, text=True, timeout=10).stdout
+        except Exception:
+            out = ""
+        g = re.match(r"Xray (\S+)", out)
+        _CV[path] = (m, g.group(1) if g else "?")
+    return _CV[path][1]
+
+
+def core():
+    """GET /core: installed xray version, the previous one (rollback), the last release check of v2ray-core."""
+    return {"ok": True, "current": core_ver(XRAY), "prev": core_ver(XRAY + ".prev"), "check": load(S + "/core.json", None)}
+
+
+def core_check(b):
+    """POST /core/check {via}: ask GitHub for the Xray-core releases (v2ray-core check), about 3 s through a tunnel."""
+    try:
+        p = subprocess.run([CORE, "check", core_via(b)], capture_output=True, text=True, timeout=45)
+    except subprocess.TimeoutExpired:
+        return 504, {"ok": False, "error": "GitHub did not answer in time"}
+    if p.returncode:
+        return 502, {"ok": False, "error": (p.stdout.strip().splitlines() or ["check failed"])[-1]}
+    return 200, core()
+
+
+def job_status():
+    p = JOB["p"]
+    running = lock_held() or bool(p and p.poll() is None)
+    try:
+        with open(JOB_LOG, encoding="utf-8", errors="replace") as f:
+            log = f.read()[-3000:]
+    except OSError:
+        log = ""
+    if not running and p and not JOB["done"]:
+        JOB["done"] = True
+        v = core_ver(XRAY)
+        if JOB["mode"].startswith("core_") and (v != JOB["v0"] or "restoring" in log):   # xray was restarted: pin again now
+            CTRL["wake"].set()                                                          # and tell the Delphi app too
+            with CTRL["lock"]:
+                ctrl_event("", "هسته xray از %s به %s رفت" % (JOB["v0"], v) if v != JOB["v0"] else "هسته تازه xray سالم بالا نیامد؛ %s برگشت" % v)
+    return {"ok": True, "running": running, "mode": JOB["mode"], "sub": JOB.get("sub", ""), "started": JOB["t"],
+            "rc": None if (running or not p) else p.returncode, "log": log}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Tunnels. Every key of ports.json is a tunnel = socks inbound + xray balancer
+# of the same tag; settings in /etc/mihomo/tunnels.json, the groups of each balancer in /etc/mihomo/xray/groups.json
+# (written by v2ray-update --build). The watcher picks the outbound of every tunnel by its policy and pins it with
+# "xray api bo" (live, no restart; an override ignores health, so it is re-checked every WATCH_S seconds):
+#   manual node on the preferred line > same node on the other line > own members (preferred line, then other)
+#   > backup tunnels in order. A pick that is still alive in the best alive group is kept (no needless switches).
+#   Nothing alive: the override is removed and the balancer's own leastLoad / fallbackTag block decides.
+# GET  /tunnels                      settings, members, current pick and why, of every tunnel
+#   line "both": its manual node on every modem at once, unpinned (a random modem per connection, one exit address) while
+#   all answer, pinned to one that does when another is down, then the backups.
+# POST /tunnel/save {id, name?, members?, line?, strict_line?, backup?, chain?, manual?, web_only?}   create or change, then build
+#      web_only: <tunnel id>: only tcp 80,443,8080,8443 uses this tunnel, the rest takes that tunnel (v2ray-update)
+# POST /tunnel/delete {id}           only tunnels made in the panel (a country tunnel always exists)
+# POST /tunnel/manual {id, tag|null} pin a node by hand (live) or go back to automatic
+# POST /tunnel/kill {id}             close its open TCP connections (they reconnect through the current node and rules)
+# off: true = out of service (kept with its port and settings; its port is blocked, the observatory does not probe its nodes
+#      (unless another tunnel uses them), the panel dashboard and the Delphi app do not show it).
+# ---------------------------------------------------------------------------------------------------------------
+WATCH_S = 10
+TUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
+CTRL = {"state": {}, "events": [], "wake": threading.Event(), "lock": threading.Lock(), "repick": set()}
+GROUP_NAMES = {"manual": "دستی", "own": "خودکار", "both": "هر دو مودم", "one": "فقط یک مودم"}
+
+
+def group_fa(g):
+    """Persian name of a watcher group for event texts (words of the web panel's groupChip); _other, _other2.. = another modem."""
+    if not g:
+        return "هیچ گره زنده‌ای نیست"
+    base = re.sub(r"_other\d*$", "", g)
+    other, g = " (مودم دیگر)" if base != g else "", base
+    if g.startswith("backup:"):
+        return "پشتیبان " + ((tunnels_cfg().get(g[7:]) or {}).get("name") or g[7:]) + other
+    return GROUP_NAMES.get(g, g) + other
+
+
+def tunnels_cfg():
+    return load(E + "/tunnels.json", {})
+
+
+EVENTS_FILE = S + "/events.json"
+MERGE_S = 180                                 # the same switch of other tunnels within this time joins one event
+
+
+def ctrl_event(tid, text):
+    """Add an event (kept in EVENTS_FILE). The same text again within MERGE_S (one modem going down moves every
+    tunnel, a few seconds apart) adds the tunnel to that event: its id becomes a comma list."""
+    now, evs = int(time.time()), CTRL["events"]
+    last = evs[-1] if evs else None
+    if last and last["text"] == text and now - last["t"] <= MERGE_S:
+        ids = [i for i in last["id"].split(",") if i]
+        if not tid or tid in ids:
+            return
+        last["id"] = ",".join(ids + [tid])
+    else:
+        evs.append({"t": now, "id": tid, "text": text})
+        del evs[:-200]
+    try:
+        save_json(EVENTS_FILE, evs)
+    except Exception:
+        pass
+
+
+def switch_reason(obs, groups, old, new):
+    """Why a tunnel left group old for group new ([(name, tags)] in policy order)."""
+    names = [n for n, _ in groups]
+    tags_of = dict(groups)
+    if old not in names or (new is not None and new not in names):
+        return ""
+    down = new is None or (new in names and names.index(new) > names.index(old))
+    tags = tags_of[old] if down else tags_of.get(new, [])
+    if not tags or not tags[0].startswith("e"):
+        return "زنجیره دوباره جواب داد" if not down else "زنجیره جواب نمی‌دهد"
+    l = tags[0][1]
+    line = line_name(l)
+    if not down:
+        return line + " دوباره جواب داد"
+    subj = [k for k in obs if k.startswith("e%s|" % l)]
+    if len(subj) > 2 and not any(obs[k].get("alive") for k in subj):
+        return "مودم %s: هیچ گرهی جواب نمی‌دهد" % line
+    if len(tags) == 1:
+        return "گره %s روی %s جواب نمی‌دهد" % (tags[0].split("|")[2], line)
+    return "%d گره روی %s جواب نمی‌دهند" % (len(tags), line)
+
+
+
+def observatory():
+    try:
+        with urllib.request.urlopen(METRICS, timeout=4) as r:
+            return json.load(r).get("observatory", {})
+    except Exception:
+        return None
+
+
+def balancer_info(tid):
+    """(override, strategy pick) of a balancer, from 'xray api bi'; None when the API does not answer."""
+    try:
+        out = subprocess.run([XRAY, "api", "bi", XAPI, tid],
+                             capture_output=True, text=True, timeout=6).stdout
+    except Exception:
+        return None
+    if "Selects:" not in out:
+        return None
+    over, sel = out.split("Selects:", 1)
+    pick = lambda s: (re.search(r"^\s*\d+\s+(\S.*\|)\s*$", s, re.M) or [None, None])[1]
+    return pick(over.split("Override:", 1)[-1]), pick(sel)
+
+
+def bo(tid, tag):
+    args = [XRAY, "api", "bo", XAPI, "-b", tid] + ([tag] if tag else ["-r"])
+    try:
+        return subprocess.run(args, capture_output=True, timeout=6).returncode == 0
+    except Exception:
+        return False
+
+
+def tunnel_groups(tid, g, manual):
+    """Ordered [(group name, [outbound tags])] of one tunnel."""
+    lines = g.get("lines") or [int(g.get("pri", 0))]   # preferred first, then the others in their order
+    sfx = lambda i: "" if i == 0 else "_other" + (str(i) if i > 1 else "")
+    if g.get("both"):
+        own = [("both", ["e%d|%s" % (l, manual) for l in lines])]
+    elif g.get("chain"):
+        own = [("manual", ["c-%s|%s" % (tid, manual)])] if manual in g.get("own", []) else []
+        own.append(("own", ["c-%s|%s" % (tid, t) for t in g.get("own", [])]))
+    else:
+        own = [("manual" + sfx(i), ["e%d|%s" % (l, manual)]) for i, l in enumerate(lines)] if manual in g.get("own", []) else []
+        own += [("own" + sfx(i), ["e%d|%s" % (l, t) for t in g.get("own", [])]) for i, l in enumerate(lines)]
+    for b in g.get("backups", []):
+        own += [("backup:%s%s" % (b["id"], sfx(i)), ["e%d|%s" % (l, t) for t in b["members"]]) for i, l in enumerate(lines)]
+    return own
+
+
+def watch_once():
+    groups = load(X + "/groups.json", None)
+    obs = observatory()
+    if groups is None or obs is None:
+        return
+    cfg = tunnels_cfg()
+    for tid, g in groups.items():
+        manual = (cfg.get(tid) or {}).get("manual")
+        if (cfg.get(tid) or {}).get("off"):   # out of service: drop the pin once, then leave it alone
+            if not CTRL["state"].get(tid, {}).get("off"):
+                bo(tid, None)
+            CTRL["state"][tid] = {"group": None, "tag": None, "manual_dead": False, "off": True}
+            continue
+        info = balancer_info(tid)
+        if info is None:                      # no balancer (no members: the inbound goes to block) or xray down
+            CTRL["state"][tid] = {"group": None, "tag": None, "manual_dead": bool(manual)}
+            continue
+        over, auto = info
+        # keep the current pick (the pin, else what leastLoad uses now: no switch when the watcher starts);
+        # after a manual change pick the best again
+        sticky = (over or auto) if tid not in CTRL["repick"] else None
+        CTRL["repick"].discard(tid)
+        alive = lambda t: bool(obs.get(t, {}).get("alive"))
+        want, gname = None, None
+        tgroups = tunnel_groups(tid, g, manual)
+        for name, tags in tgroups:
+            live = [t for t in tags if alive(t)]
+            if live:
+                gname = name
+                want = sticky if sticky in live else min(live, key=lambda t: obs[t].get("delay") or 99999)
+                if name == "both":            # no pin while every modem answers
+                    gname, want = ("both", None) if len(live) == len(tags) else ("one", live[0])
+                break
+        if want != over:
+            if bo(tid, want):
+                old = CTRL["state"].get(tid, {}).get("group")
+                if old != gname and old is not None:
+                    why = switch_reason(obs, tgroups, old, gname)
+                    ctrl_event(tid, "%s → %s%s" % (group_fa(old), group_fa(gname),
+                                                   " · " + why if why else ""))
+        CTRL["state"][tid] = {"group": gname, "tag": want or auto, "manual_dead": bool(manual) and not (gname or "").startswith(("manual", "both", "one")),
+                              "t": int(time.time())}
+
+
+def watcher():
+    while True:
+        try:
+            with CTRL["lock"]:
+                watch_once()
+        except Exception as e:
+            ctrl_event("", "watcher error: %s" % e)
+        try:
+            hist_sample()
+        except Exception as e:
+            print("history: %s" % e, file=sys.stderr)
+        CTRL["wake"].wait(WATCH_S)
+        CTRL["wake"].clear()
+
+
+def run_build(mode="--build"):
+    """Apply tunnels.json (mode --lines: and new lines): v2ray-update (waits for a running update; a changed config is applied live, xray is
+    restarted only when a part other than inbounds, outbounds and routing changed)."""
+    env = dict(os.environ, V2_WAIT="120")
+    try:
+        p = subprocess.run([UPDATE, mode], capture_output=True, text=True, timeout=150, env=env)
+    except Exception as e:
+        return False, str(e)
+    CTRL["wake"].set()                        # new balancers have no pins: the watcher sets them again now
+    if "xray restarted" in p.stdout:
+        time.sleep(2)                         # let the API of the restarted xray come up, then pin again
+        CTRL["wake"].set()
+    return p.returncode == 0, (p.stdout + p.stderr)[-300:]
+
+
+NIC = {}   # last byte counters of the modem NICs: {dev: (time, rx, tx)}
+
+
+def nic_rates():
+    """Live rate of this server's own card of every line since the previous call: node tests, speed tests and tunnels of this
+    server. The LAN card also carries the router's tunnel traffic."""
+    out, now = {}, time.time()
+    for line in LINES.values():
+        dev = line_dev(line)
+        try:
+            rx, tx = (int(open("/sys/class/net/%s/statistics/%s_bytes" % (dev, k)).read()) for k in ("rx", "tx"))
+        except (OSError, ValueError):
+            continue
+        t0, rx0, tx0 = NIC.get(dev, (0, rx, tx))
+        dt = now - t0
+        NIC[dev] = (now, rx, tx)
+        out[line] = {"down": int((rx - rx0) / dt) if 0 < dt < 600 else 0, "up": int((tx - tx0) / dt) if 0 < dt < 600 else 0}
+    return out
+
+
+def tunnels():
+    ports, cfg, groups = load(E + "/ports.json", {}), tunnels_cfg(), load(X + "/groups.json", {})
+    known = load(S + "/countries.json", {})
+    exits = {(e["tag"], e["line"]): e.get("ip", "") for e in load(S + "/exits.json", [])}
+    obs = observatory() or {}
+    conns = tunnel_conns()
+    res = []
+    for tid in sorted(ports):
+        c = dict(cfg.get(tid) or {})
+        g = groups.get(tid, {})
+        st = CTRL["state"].get(tid, {})
+        tag = st.get("tag")
+        active = None
+        if tag:
+            line = "chain" if tag.startswith("c-") else "both" if st.get("group") == "both" else LINES.get(tag[1], "")
+            base = tag.split("|", 1)[1]
+            active = {"tag": base, "line": line, "delay_ms": obs.get(tag, {}).get("delay"),
+                      "exit_ip": exits.get((base, int(tag[1])), "") if line != "chain" else "",
+                      "country": known.get(base, {}).get("loc", "")}
+        alive = dict.fromkeys(LINES.values(), 0)
+        for t in g.get("own", []):
+            for l in LINES:
+                if obs.get("e%s|%s" % (l, t), {}).get("alive"):
+                    alive[LINES[l]] += 1
+        res.append({"id": tid, "name": c.get("name") or "", "port": ports[tid], "country_tunnel": bool(re.match(r"^[A-Z]{2}$", tid)),
+                    "members": c.get("members") or {"countries": [tid]}, "line": c.get("line", "auto"),
+                    "strict_line": bool(c.get("strict_line")), "backup": c.get("backup", []), "chain": c.get("chain"),
+                    "manual": c.get("manual"), "web_only": c.get("web_only"), "own": g.get("own", []), "alive": alive, "active": active,
+                    "group": st.get("group"), "manual_dead": st.get("manual_dead", False), "off": bool(c.get("off")),
+                    "conns": conns.get(str(ports[tid]), 0)})
+    return {"ok": True, "tunnels": res, "events": CTRL["events"][-50:], "nics": nic_rates()}
+
+
+def tunnel_conns():
+    """Open TCP connections per local port (each tunnel's socks port: the router's nuctun and other socks clients)."""
+    try:
+        out = subprocess.run(["ss", "-Htn", "state", "established"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return {}
+    n = {}
+    for ln in out.splitlines():
+        p = ln.split()
+        if len(p) >= 3:
+            port = p[2].rsplit(":", 1)[-1]
+            n[port] = n.get(port, 0) + 1
+    return n
+
+
+def tunnel_kill(b):
+    """Close every open TCP connection of a tunnel (ss -K on its socks port; both ends get a reset). The clients connect
+    again at once through the router's current rules and the tunnel's current node: connections that stayed on a tunnel
+    after the router's default tunnel or the tunnel's node changed move over. UDP (QUIC) has no connection here and
+    ends by itself when idle."""
+    tid = str(b.get("id", ""))
+    port = load(E + "/ports.json", {}).get(tid)
+    if not port:
+        return 404, {"ok": False, "error": "unknown tunnel"}
+    try:
+        p = subprocess.run(["ss", "-K", "-Htn", "state", "established", "( sport = :%d )" % int(port)],
+                           capture_output=True, text=True, timeout=10)
+    except Exception as e:
+        return 500, {"ok": False, "error": str(e)}
+    if p.returncode:
+        return 500, {"ok": False, "error": (p.stderr.strip() or "ss failed")[-300:]}
+    n = sum(1 for ln in p.stdout.splitlines() if ln.strip())
+    with CTRL["lock"]:
+        ctrl_event(tid, "%d اتصال باز تونل بسته شد" % n)
+    return 200, {"ok": True, "closed": n}
+
+
+def _clean_tunnel(b, ports, nodes_tags):
+    t = {}
+    if "name" in b:
+        t["name"] = str(b["name"] or "")[:40]
+    if "members" in b:
+        m = b["members"] or {}
+        if not isinstance(m, dict):
+            raise ValueError("members: object expected")
+        t["members"] = {k: [str(x) for x in (m.get(k) or [])][:200] for k in ("countries", "sources", "nodes", "exclude")}
+        for x in t["members"]["nodes"] + t["members"]["exclude"]:
+            if x not in nodes_tags:
+                raise ValueError("unknown node: " + x)
+    if "line" in b:
+        if b["line"] not in ("auto", "both", *LINES.values()):
+            raise ValueError("line: auto | both | a line id")
+        if b["line"] == "both" and len(LINES) < 2:
+            raise ValueError("line both needs two modems")
+        t["line"] = b["line"]
+    if "strict_line" in b:
+        t["strict_line"] = bool(b["strict_line"])
+    if "backup" in b:
+        bk = [str(x) for x in (b["backup"] or [])]
+        if len(bk) > 3 or len(set(bk)) != len(bk) or any(x not in ports for x in bk):
+            raise ValueError("backup: up to 3 different existing tunnels")
+        t["backup"] = bk
+    if "chain" in b:
+        ch = b["chain"]
+        if ch:
+            if not isinstance(ch, dict) or ch.get("front") not in nodes_tags or ch.get("line") not in LINES.values():
+                raise ValueError("chain: {front: <node tag>, line: <line id>}")
+            ch = {"front": ch["front"], "line": ch["line"]}
+        t["chain"] = ch or None
+    if "manual" in b:
+        if b["manual"] is not None and b["manual"] not in nodes_tags:
+            raise ValueError("unknown node: %s" % b["manual"])
+        t["manual"] = b["manual"]
+    if "off" in b:
+        t["off"] = bool(b["off"])
+    if "web_only" in b:   # id of the tunnel that carries everything but tcp to the web ports, or null
+        if b["web_only"] is not None and b["web_only"] not in ports:
+            raise ValueError("web_only: an existing tunnel or null")
+        t["web_only"] = b["web_only"] or None
+    return t
+
+
+def add_member(cur, tid, tag):
+    """Make sure a node is a member of the tunnel (members.nodes); a country tunnel keeps its country filter."""
+    m = cur.setdefault("members", {"countries": [tid] if re.match(r"^[A-Z]{2}$", tid) else [], "sources": [], "nodes": [], "exclude": []})
+    m.setdefault("nodes", [])
+    if tag not in m["nodes"]:
+        m["nodes"].append(tag)
+
+
+def tunnel_edit(action, b):
+    tid = str(b.get("id", ""))
+    if not TUN_ID_RE.match(tid):
+        return 400, {"ok": False, "error": "id: letters, digits, _ or -, up to 20"}
+    nodes_tags = {o["tag"] for o in load(S + "/nodes.json", [])}
+    with FILE_LOCK:
+        ports, acc, cfg = load(E + "/ports.json", {}), load(E + "/listeners.json", {}), tunnels_cfg()
+        if action == "manual":
+            if tid not in ports:
+                return 404, {"ok": False, "error": "unknown tunnel"}
+            tag = b.get("tag")
+            if tag is not None and tag not in nodes_tags:
+                return 400, {"ok": False, "error": "unknown node"}
+            cur = cfg.setdefault(tid, {})
+            both = cur.get("line") == "both"
+            if both and tag is None:
+                return 400, {"ok": False, "error": "a tunnel over both modems needs a chosen node"}
+            cur["manual"] = tag
+            new = tag is not None and tag not in load(X + "/groups.json", {}).get(tid, {}).get("own", [])
+            need_build = new or both          # both: the node is the selector of the balancer
+            if new:
+                add_member(cur, tid, tag)
+            save_json(E + "/tunnels.json", cfg)
+            CTRL["repick"].add(tid)
+            if not need_build:
+                CTRL["wake"].set()
+                return 200, {"ok": True, "applied": "live"}
+        elif action == "delete":
+            if tid not in ports:
+                return 404, {"ok": False, "error": "unknown tunnel"}
+            if re.match(r"^[A-Z]{2}$", tid):
+                return 400, {"ok": False, "error": "a country tunnel cannot be deleted"}
+            if any(tid in (c or {}).get("backup", []) or (c or {}).get("web_only") == tid for c in cfg.values()):
+                return 409, {"ok": False, "error": "another tunnel uses it as a backup or for its non-web traffic"}
+            for d in (ports, acc, cfg):
+                d.pop(tid, None)
+            save_json(E + "/tunnels.json", cfg)
+            save_json(E + "/listeners.json", acc)
+            save_json(E + "/ports.json", ports)
+        else:   # save
+            new = tid not in ports
+            if new and re.match(r"^[A-Z]{2}$", tid):
+                return 400, {"ok": False, "error": "two capital letters are kept for country tunnels"}
+            t = _clean_tunnel(b, ports, nodes_tags)
+            if tid in t.get("backup", []):
+                return 400, {"ok": False, "error": "a tunnel cannot be its own backup"}
+            wo = t.get("web_only", (cfg.get(tid) or {}).get("web_only"))
+            if wo and (wo == tid or (cfg.get(wo) or {}).get("web_only")):
+                return 400, {"ok": False, "error": "web_only: the non-web traffic needs a tunnel that is not web-only itself"}
+            if wo and any((c or {}).get("web_only") == tid for c in cfg.values()):
+                return 400, {"ok": False, "error": "web_only: another tunnel sends its non-web traffic here"}
+            cur = dict(cfg.get(tid) or {})
+            cur.update(t)
+            if new:
+                cur.setdefault("members", {"countries": [], "sources": [], "nodes": [], "exclude": []})
+            if cur.get("line") == "both" and (not cur.get("manual") or cur.get("chain")
+                                               or any(o["tag"] == cur["manual"] and is_lan(o) for o in load(S + "/nodes.json", []))):
+                return 400, {"ok": False, "error": "a tunnel over both modems needs a chosen node, no chain and no LAN node"}
+            if cur.get("manual"):
+                if cur["manual"] in (cur.get("members") or {}).get("exclude", []):
+                    return 400, {"ok": False, "error": "the manual node is excluded from this tunnel"}
+                add_member(cur, tid, cur["manual"])
+            CTRL["repick"].add(tid)
+            if new:
+                ports[tid] = max([7890] + list(ports.values())) + 1
+                acc[tid] = {"user": "np-" + tid.lower(), "pass": secrets.token_urlsafe(18).replace("-", "").replace("_", "")}
+                save_json(E + "/listeners.json", acc)
+                save_json(E + "/ports.json", ports)
+            cfg[tid] = cur
+            save_json(E + "/tunnels.json", cfg)
+    ok, log = run_build()
+    res = {"ok": ok, "applied": "build", "log": log}
+    if ok and (action == "delete" or action == "save" and set(b) - {"id", "off"}):   # off alone changes no endpoint
+        res["router"] = router_sync()[1]   # new or removed socks endpoints reach nuctun (its xray restarts only if they changed)
+    return (200 if ok else 500), res
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Router link (step 3): the panel drives nuctun on OpenWrt through its CGI with the router token
+# (/etc/mihomo/router.token, 600). GET /router/status|lists|route_test|geo, POST /router/<change> (whitelist below).
+# router_sync() sends every tunnel (socks endpoint + login) to nuctun's v2_sync after each tunnel change, so the router
+# reads its V2ray exits from /etc/nuctun/v2tunnels.json instead of the old uci passwall2.mh_* nodes.
+# ---------------------------------------------------------------------------------------------------------------
+ROUTER_URL = os.environ.get("V2_ROUTER_URL", "http://%s/cgi-bin/nuctun")   # %s = router of net.json
+ROUTER_GET = ("status", "lists", "route_test", "geo", "paths", "probe", "probe_all", "dns_test")
+ROUTER_POST = ("set_tunnel", "set_list_dest", "list_save", "list_delete", "list_move", "set_modem", "set_proxy_line", "geo_source", "geo_update",
+               "start", "stop", "restart", "dns_save")
+# Second proxy: /rpanel/<action> -> the nucpanel CGI of the router (kill switch, modems, snapshot), same token.
+RPANEL_URL = os.environ.get("V2_RPANEL_URL", "http://%s/cgi-bin/nucpanel")
+RPANEL_GET = ("lines", "killswitch", "events", "ipv6", "traffic")
+RPANEL_POST = ("iface_save", "iface_delete", "iface_confirm", "killswitch", "ipv6", "killswitch_save", "killswitch_delete", "snapshot")
+BODY_ACTIONS = ("list_save", "dns_save", "killswitch_save")   # POSTs whose JSON body is passed on
+QS_RE = re.compile(r"^[A-Za-z0-9_.,:=&%+-]{0,1200}$")
+
+
+def qs_ok(qs):   # "a" is the action: never from the client (both CGIs keep the last a=, the proxy appends its own)
+    return bool(QS_RE.match(qs)) and "a" not in parse_qs(qs, keep_blank_values=True)
+
+
+def router_call(action, qs="", body=None, timeout=60, post=None, base=None, to=None):   # to: (address, token) of a router not saved yet
+    if not to and not NET.get("router"):
+        return 503, {"ok": False, "error": "no router connected"}
+    try:
+        addr, tok = to or (NET["router"], open(E + "/router.token").read().strip())
+    except OSError:
+        return 503, {"ok": False, "error": "router.token missing on the tunnel server"}
+    url = "%s?%sa=%s" % ((base or ROUTER_URL).replace("%s", addr), (qs + "&") if qs else "", action)
+    if post is None:
+        post = action in ROUTER_POST or action == "v2_sync"
+    data = json.dumps(body).encode() if body is not None else (b"" if post else None)
+    req = urllib.request.Request(url, data=data, headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
+                                 method="POST" if data is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.load(e)
+        except Exception:
+            return 502, {"ok": False, "error": "router answered %d" % e.code}
+    except Exception as e:
+        return 502, {"ok": False, "error": "router unreachable: %s" % e}
+
+
+def router_sync():
+    ports, acc, cfg = load(E + "/ports.json", {}), load(E + "/listeners.json", {}), tunnels_cfg()
+    tl = [{"id": tid, "name": (cfg.get(tid) or {}).get("name") or "", "address": BIND[0], "port": ports[tid],
+           "user": acc[tid]["user"], "pass": acc[tid]["pass"], "line": (cfg.get(tid) or {}).get("line")} for tid in sorted(ports) if tid in acc]
+    return router_call("v2_sync", body={"tunnels": tl}, timeout=90)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Lines (modems): net.json, see netcfg.py. GET /lines -> lines, dns, router, the network cards, the router's interfaces and a
+# pending change. POST /lines/save {lines: [...], dns?, router?} (the order is the priority). A change of an address is undone
+# after CONFIRM_S unless the panel, which must still reach this server for it, sends POST /lines/confirm.
+# ---------------------------------------------------------------------------------------------------------------
+CONFIRM_S = 90
+PENDING = E + "/net.pending"      # {"until": time, "prev": the net.json before, "cards": {dev: [address, gateway]} before}; survives a restart of this service
+LINE_KEYS = ("id", "name", "dev", "modem", "host", "iface")
+
+
+def lines_public():
+    """What every page needs to show the lines."""
+    return [{k: l.get(k, "") for k in ("id", "name", "dev", "modem", "host", "iface", "enabled")} for l in NET["lines"]]
+
+
+def lines_get():
+    p = load(PENDING, None)
+    code, r = router_call("lines", timeout=15, post=False, base=RPANEL_URL) if NET.get("router") else (0, {})
+    return {"ok": True, "lines": NET["lines"], "dns": NET["dns"], "router": NET.get("router", ""), "lan": NET["lan"], "nics": netcfg.nics(),
+            "max": netcfg.MAX_LINES, "modems": netcfg.MODEMS, "ifaces": r.get("ifaces") if code == 200 else None, "router_free": r.get("free") or [], "router_pending": bool(r.get("pending")),
+            "router_error": r.get("error", "") if code not in (0, 200) else "", "pending": max(0, int(p["until"] - time.time())) if p else None}
+
+
+def line_users(lid, n):
+    """Names of what still needs a line: it cannot be deleted before they are changed."""
+    use = ["تونل " + ((c or {}).get("name") or t) for t, c in tunnels_cfg().items()
+           if (c or {}).get("line") == lid or ((c or {}).get("chain") or {}).get("line") == lid]
+    use += ["گره " + o["tag"].rstrip("|").split("|", 1)[-1] for o in load(S + "/nodes.json", []) if (o.get("_awg") or {}).get("only_line") == n]
+    return use + (["دریافت اشتراک‌ها"] if subs_via() == lid else [])
+
+
+def lines_new(b):
+    """The net.json a save asks for. ValueError = refused."""
+    if not isinstance(b.get("lines"), list) or not all(isinstance(l, dict) for l in b["lines"]):
+        raise ValueError("lines: a list")
+    old = {l["id"]: l for l in NET["lines"]}
+    used, lines = {l["n"] for l in NET["lines"]}, []
+    for l in b["lines"]:
+        ip = l.get("ip") if isinstance(l.get("ip"), dict) else {}
+        x = {**{k: str(l.get(k) or "").strip() for k in LINE_KEYS}, "enabled": bool(l.get("enabled")),
+             "ip": {k: str(ip[k]).strip() for k in ("mode", "addr", "gw") if ip.get(k)} or {"mode": "system"}}
+        x["modem"] = x["modem"] or "none"
+        if x["id"] in old:
+            x["n"] = old[x["id"]]["n"]
+        else:
+            x["n"] = next(n for n in range(10) if n not in used)
+            used.add(x["n"])
+        lines.append(x)
+    c = {**NET, "lines": lines, "dns": [str(d).strip() for d in b.get("dns", NET["dns"])], "router": str(b.get("router", NET.get("router", ""))).strip()}
+    err = netcfg.errors(c)
+    cards = {n["dev"] for n in netcfg.nics()}
+    err += ["line %s: no network card %s" % (l["id"], l["dev"]) for l in lines if l["dev"] not in cards and l["dev"] != old.get(l["id"], {}).get("dev")]
+    for lid in old.keys() - {l["id"] for l in lines}:
+        use = line_users(lid, old[lid]["n"])
+        if use:
+            err.append("«%s» حذف نمی‌شود چون به کار می‌رود: %s" % (old[lid]["name"], "، ".join(use[:6])))
+    if err:
+        raise ValueError("; ".join(err))
+    return c
+
+
+def net_restart():
+    return subprocess.run(["systemctl", "restart", "nucpanel-net.service"], capture_output=True, timeout=60).returncode == 0
+
+
+def lines_apply(c, build):
+    netcfg.save(c)
+    net_use(netcfg.load())
+    return run_build("--lines") if build else (True, "")
+
+
+def lines_save(b):
+    if os.path.exists(PENDING):
+        return 409, {"ok": False, "error": "یک تغییر شبکه هنوز منتظر تأیید است"}
+    c, prev = lines_new(b), NET
+    key = lambda x, ks: [[l.get(k) for k in ks] for l in x["lines"]]
+    addr = lambda x: {l["id"]: (l["dev"], l["enabled"], l["ip"]) for l in x["lines"] if (l.get("ip") or {}).get("mode", "system") != "system"}
+    build = key(c, ("id", "dev", "enabled")) != key(prev, ("id", "dev", "enabled")) or c["dns"] != prev["dns"]
+    moved = addr(c) != addr(prev)
+    with FILE_LOCK:
+        gone = {l["n"] for l in prev["lines"]} - {l["n"] for l in c["lines"]}
+        if gone:   # the number may be given to another line later
+            save_json(S + "/exits.json", [e for e in load(S + "/exits.json", []) if e["line"] not in gone])
+        if moved:
+            devs = {l["dev"] for x in (c, prev) for l in x["lines"] if (l.get("ip") or {}).get("mode", "system") != "system"}
+            save_json(PENDING, {"until": time.time() + CONFIRM_S, "prev": prev,
+                                "cards": {n["dev"]: [n["addr"], n["gw"]] for n in netcfg.nics() if n["dev"] in devs}})
+        ok, log = lines_apply(c, build)
+        if ok and moved:
+            ok, log = net_restart(), "nucpanel-net.service failed"
+        new = {l["dev"] for l in c["lines"]} - {l["dev"] for l in prev["lines"]}
+        gws = [n["gw"] for n in netcfg.nics() if n["dev"] in new and n["gw"] and n["gw"] not in c["dns"]]
+        if ok and gws:   # a new modem is a resolver too: with only the old ones, the names of the nodes are lost together with the old modem
+            c = {**c, "dns": (c["dns"] + gws)[:4]}
+            ok, log = lines_apply(c, True)
+        if not ok:
+            lines_undo(prev, build)
+            return 500, {"ok": False, "error": "چیزی عوض نشد: " + log}
+    if moved:
+        threading.Thread(target=lines_wait, daemon=True).start()
+    res = {"ok": True, "confirm": CONFIRM_S if moved else 0}
+    if c["router"] and key(c, LINE_KEYS + ("enabled",)) != key(prev, LINE_KEYS + ("enabled",)):
+        res["router"] = router_lines()
+    return 200, res
+
+
+def lines_undo(prev, build=True):
+    p = load(PENDING, None)
+    if p:
+        netcfg.save(prev)
+        net_restart()
+        managed = {l["dev"] for l in netcfg.enabled(prev) if (l.get("ip") or {}).get("mode", "system") != "system"}
+        n_of = {l["dev"]: l["n"] for l in NET["lines"] + prev["lines"]}
+        for dev, (addr, gw) in p["cards"].items():   # the OS gave this card its address before: give it back
+            if dev not in managed:
+                netcfg.set_addr({"dev": dev, "n": n_of.get(dev, 9)}, addr, gw)
+        os.unlink(PENDING)
+    lines_apply(prev, build)
+
+
+def lines_wait():
+    """Undo a pending address change when its time is over; also called at start, for a change made before a restart."""
+    while True:
+        p = load(PENDING, None)
+        if not p:
+            return
+        if time.time() >= p["until"]:
+            with FILE_LOCK:
+                if os.path.exists(PENDING):   # not confirmed in the last moment
+                    lines_undo(p["prev"])
+                    ctrl_event("", "تغییر شبکه تأیید نشد؛ تنظیم قبلی برگشت")
+            if NET.get("router"):
+                router_lines()
+            return
+        time.sleep(1)
+
+
+def lines_confirm():
+    with FILE_LOCK:
+        if not os.path.exists(PENDING):
+            return 409, {"ok": False, "error": "زمان تأیید گذشت و تنظیم قبلی برگشت"}
+        os.unlink(PENDING)
+    return 200, {"ok": True}
+
+
+def router_lines():
+    """Send the lines the router has an interface for (failover order, rules «line», signal). Returns the router's answer."""
+    ls = [{"id": l["id"], "iface": l["iface"], "modem": l["modem"], "host": l["host"]} for l in netcfg.enabled(NET) if l.get("iface")]
+    if not ls:
+        return {"ok": True}
+    code, r = router_call("set_lines", body={"lines": {l["id"]: l["iface"] for l in ls}}, timeout=90, post=True)   # first: it may refuse
+    return r if code != 200 else router_call("lines_save", body={"lines": ls}, timeout=60, post=True, base=RPANEL_URL)[1]
+
+
+def router_link(b):
+    """POST /routerlink {address, token}: connect a router prepared with install-nucpanel.sh. The token is tried first; then both
+    sides know each other: router.token and net.json here, address and token of this server there, and the lines and tunnels are sent."""
+    to = str(b.get("address", "")).strip(), str(b.get("token", "")).strip()
+    if not netcfg._valid(netcfg.ipaddress.IPv4Address, to[0]) or not re.match(r"^[A-Za-z0-9_-]{16,128}$", to[1]):
+        return 400, {"ok": False, "error": "آدرس روتر و کد اتصال (خط TOKEN نصب‌کننده روتر) لازم است"}
+    code, r = router_call("lines", timeout=15, post=False, base=RPANEL_URL, to=to)
+    if code != 200:
+        return 502, {"ok": False, "error": "کد اتصال نادرست است" if code == 403 else "روتر پاسخ نداد یا نصب‌کننده روی آن اجرا نشده است: " + r.get("error", "")}
+    # the interface of the same modem on the router: the same gateway, or the only one of both sides
+    gw, up = {n["dev"]: n["gw"] for n in netcfg.nics()}, [i for i in r.get("ifaces") or [] if i.get("gw")]
+    lines = [dict(l) for l in NET["lines"]]
+    for l in lines:
+        same = [i["iface"] for i in up if i["gw"] == gw.get(l["dev"])] or [i["iface"] for i in up if len(up) == len(lines) == 1]
+        if not l.get("iface") and same and same[0] not in [x.get("iface") for x in lines]:
+            l["iface"] = same[0]
+    with FILE_LOCK:
+        with open(os.open(E + "/router.token", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            print(to[1], file=f)
+        lines_apply({**NET, "router": to[0], "lines": lines}, False)
+    for what, (code, r) in (("نشانی پنل", router_call("v2ray_link", body={"address": BIND[0], "port": BIND[1], "token": TOKEN}, post=True, base=RPANEL_URL)),
+                            ("مودم‌ها", (200, router_lines())), ("تونل‌ها", router_sync())):
+        if code != 200 or not r.get("ok"):
+            return 502, {"ok": False, "error": "روتر وصل شد، ولی فرستادن %s ناموفق بود: %s" % (what, r.get("error", ""))}
+    return 200, {"ok": True, "lines": sum(1 for l in lines if l.get("iface"))}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Backup / restore of the settings (phase 3). GET /backup: one JSON file with the subscriptions, manual nodes,
+# tunnels (with their ports and socks logins), preferred modem and the router's lists, DNS and default tunnel. It holds
+# secrets and is not encrypted (the user's choice). POST /restore/check {backup}: validate, return the differences.
+# POST /restore/apply {backup}: keep the current settings in $S/restore-pre-<time>.json and take a router snapshot
+# (if it runs on Proxmox) first, then write only what differs, build, sync the tunnels to nuctun and save the router lists that differ.
+# ---------------------------------------------------------------------------------------------------------------
+BK_KIND = "nucpanel-v2ray-backup"
+BK_FILES = (("subs", "subs.json", list), ("manual", "manual.json", list), ("tunnels", "tunnels.json", dict),
+            ("ports", "ports.json", dict), ("listeners", "listeners.json", dict))
+LIST_NAME_RE = re.compile(r"^[a-z0-9_]{1,24}$")
+RESTORE_LOCK = threading.Lock()
+
+
+# LAN device names for the panel: the router may run no DHCP and a modem may give its client list only after a
+# login, so names are typed in the panel. Key = MAC (aa:bb:cc:dd:ee:ff, survives a new DHCP address) or IPv4.
+DEVNAMES = E + "/devnames.json"
+DEVKEY_RE = re.compile(r"^([0-9a-f]{2}(:[0-9a-f]{2}){5}|[0-9]{1,3}(\.[0-9]{1,3}){3})$")
+
+
+DEVAUTO = E + "/devauto.json"   # names the LAN devices announce themselves: {mac: {name, ip, t}}
+DEVAUTO_S = 300
+
+
+def nb_name(ip):   # NetBIOS node status (UDP 137, Windows): the unique workstation name
+    q = struct.pack(">HHHHHH", secrets.randbelow(65536), 0, 1, 0, 0, 0) + b"\x20CK" + b"A" * 30 + b"\x00" + struct.pack(">HH", 0x21, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(1.0)
+        try:
+            s.sendto(q, (ip, 137))
+            d = s.recv(2048)
+        except OSError:
+            return None
+    try:
+        i = 57
+        for _ in range(d[56]):
+            if d[i + 15] == 0 and not struct.unpack(">H", d[i + 16:i + 18])[0] & 0x8000:
+                return d[i:i + 15].decode("ascii", "replace").strip() or None
+            i += 18
+    except (IndexError, struct.error):
+        pass
+    return None
+
+
+def mdns_name(ip):   # unicast mDNS reverse lookup (UDP 5353, phones, Macs, Linux with avahi): host.local -> host
+    rev = ".".join(reversed(ip.split("."))) + ".in-addr.arpa"
+    q = struct.pack(">HHHHHH", 0, 0, 1, 0, 0, 0) + b"".join(bytes([len(x)]) + x.encode() for x in rev.split(".")) + b"\x00" + struct.pack(">HH", 12, 0x8001)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(1.0)
+        try:
+            s.sendto(q, (ip, 5353))
+            d = s.recv(4096)
+        except OSError:
+            return None
+
+    def rd(i, depth=0):
+        out = []
+        while depth < 10:
+            n = d[i]
+            if n == 0:
+                return out, i + 1
+            if n & 0xC0 == 0xC0:
+                return out + rd(struct.unpack(">H", d[i:i + 2])[0] & 0x3FFF, depth + 1)[0], i + 2
+            out.append(d[i + 1:i + 1 + n].decode("utf-8", "replace"))
+            i += 1 + n
+        return out, i
+    try:
+        if not struct.unpack(">H", d[6:8])[0]:
+            return None
+        i = 12
+        for _ in range(struct.unpack(">H", d[4:6])[0]):
+            i = rd(i)[1] + 4
+        i = rd(i)[1] + 10
+        name = ".".join(rd(i)[0])
+    except (IndexError, struct.error):
+        return None
+    return re.sub(r"\.local$", "", name) or None
+
+
+def devauto_once():   # ask every LAN device the router sees (ARP: ip -> mac) for its own name; keep the last one per MAC 30 days
+    c, r = router_call("paths", "devs=1", timeout=20)
+    macs = r.get("macs") or {} if c == 200 else {}
+    ips = [ip for ip in macs if DEVKEY_RE.match(ip) and DEVKEY_RE.match(macs[ip])]
+    with ThreadPoolExecutor(8) as ex:
+        got = dict(zip(ips, ex.map(lambda ip: nb_name(ip) or mdns_name(ip), ips)))
+    now = int(time.time())
+    with FILE_LOCK:
+        cur = load(DEVAUTO, {}) or {}
+        new = {m: v for m, v in cur.items() if now - v.get("t", 0) < 30 * 86400}
+        for ip, name in got.items():
+            if name:
+                new[macs[ip]] = {"name": " ".join(name.split())[:40], "ip": ip, "t": now}
+        if new != cur:
+            save_json(DEVAUTO, new)
+
+
+def devauto_loop():
+    while True:
+        try:
+            devauto_once()
+        except Exception as e:
+            print("devauto: %s" % e, file=sys.stderr)
+        time.sleep(DEVAUTO_S)
+
+
+# Owner of a bare-IP destination for the panel's paths tab: iptoasn.com ip2asn-v4 (PDDL, public domain),
+# fetched straight from the Iran line every 14 days to /var/lib/mihomo/ip2asn-v4.tsv.gz, kept in three compact arrays.
+IPASN_URL, IPASN = "https://iptoasn.com/data/ip2asn-v4.tsv.gz", S + "/ip2asn-v4.tsv.gz"
+IPASN_DB = {"lo": None, "hi": None, "asn": None, "info": {}, "t": 0}
+IPV4_RE = re.compile(r"^(?:(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])$")
+ASN_NAME = {   # well-known networks by a short name; the rest by the AS description
+    **dict.fromkeys((62041, 62014, 59930, 44907, 211157), "تلگرام"),
+    **dict.fromkeys((15169, 396982, 36040, 19527, 36492, 139070, 16550), "گوگل"), **dict.fromkeys((32934, 63293), "متا (اینستاگرام، واتس‌اپ)"),
+    **dict.fromkeys((8075, 8068, 8069, 12076), "مایکروسافت"), **dict.fromkeys((16509, 14618, 8987), "آمازون"), **dict.fromkeys((13335, 209242), "کلادفلر"),
+    **dict.fromkeys((45102, 37963, 24429), "علی‌بابا (ابر)"), **dict.fromkeys((20940, 16625, 21342, 33905, 63949), "آکامای"), **dict.fromkeys((714, 6185), "اپل"),
+    54113: "فستلی", 24940: "هتزنر", 16276: "OVH", 14061: "دیجیتال‌اوشن", 13414: "ایکس (توییتر)", 2906: "نتفلیکس", 31898: "اوراکل",
+    **dict.fromkeys((132203, 45090), "تنسنت"), **dict.fromkeys((396986, 138699), "بایت‌دنس (تیک‌تاک)"),
+    58224: "مخابرات ایران", 12880: "زیرساخت ایران", 197207: "همراه اول", 44244: "ایرانسل", 57218: "رایتل", **dict.fromkeys((202468, 205585), "ابر آروان"),
+    31549: "شاتل", 43754: "آسیاتک", 16322: "پارس آنلاین", 50810: "مبین‌نت", 25184: "افرانت",
+}
+
+
+def ipasn_load():
+    import array, gzip
+    lo, hi, asn, info = array.array("I"), array.array("I"), array.array("I"), {}
+    ip = lambda a: struct.unpack(">I", socket.inet_aton(a))[0]
+    with gzip.open(IPASN, "rt", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if len(p) < 5 or p[2] == "0":
+                continue
+            a = int(p[2])
+            lo.append(ip(p[0])); hi.append(ip(p[1])); asn.append(a)
+            if a not in info:
+                d = p[4]; m = re.match(r"^[A-Z0-9-]+ (.+)$", d)
+                info[a] = (p[3], ASN_NAME.get(a) or (m.group(1) if m else d).strip()[:40])
+    IPASN_DB.update(lo=lo, hi=hi, asn=asn, info=info, t=os.path.getmtime(IPASN))
+
+
+def ipasn_loop():   # load at start, fetch when missing or 14 days old (checked daily)
+    while True:
+        try:
+            if not os.path.exists(IPASN) or time.time() - os.path.getmtime(IPASN) > 14 * 86400:
+                tmp = IPASN + ".new"
+                with urllib.request.urlopen(urllib.request.Request(IPASN_URL, headers={"User-Agent": "nucpanel"}), timeout=120) as r, open(tmp, "wb") as f:
+                    while True:
+                        b = r.read(1 << 16)
+                        if not b:
+                            break
+                        f.write(b)
+                os.replace(tmp, IPASN)
+            if not IPASN_DB["lo"] or IPASN_DB["t"] != os.path.getmtime(IPASN):
+                ipasn_load()
+        except Exception as e:
+            print("ipasn: %s" % e, file=sys.stderr)
+        time.sleep(86400)
+
+
+def ipowner(q):   # GET /ipowner?ips=a,b,c -> {ip: {asn, cc, name}} for public IPv4 addresses found in the table
+    import bisect
+    ips = [x for x in parse_qs(q).get("ips", [""])[0].split(",") if IPV4_RE.match(x)][:500]
+    D, out = IPASN_DB, {}
+    if not D["lo"]:
+        return {"ok": True, "ready": False, "owners": {}}
+    for a in ips:
+        n = struct.unpack(">I", socket.inet_aton(a))[0]
+        i = bisect.bisect_right(D["lo"], n) - 1
+        if i >= 0 and n <= D["hi"][i]:
+            cc, name = D["info"][D["asn"][i]]
+            out[a] = {"asn": D["asn"][i], "cc": cc, "name": name}
+    return {"ok": True, "ready": True, "owners": out}
+
+
+def devnames_get():
+    return {"ok": True, "names": load(DEVNAMES, {}), "auto": {m: v["name"] for m, v in (load(DEVAUTO, {}) or {}).items()}}
+
+
+def devnames_save(b):
+    names = b.get("names")
+    if not isinstance(names, dict) or len(names) > 300:
+        return 400, {"ok": False, "error": "names = {mac or ip: name}, up to 300"}
+    out = {}
+    for k, v in names.items():
+        k, v = str(k).strip().lower(), " ".join(str(v).split())[:40]
+        if not DEVKEY_RE.match(k):
+            return 400, {"ok": False, "error": "bad device key: %s" % k[:40]}
+        if v:
+            out[k] = v
+    with FILE_LOCK:
+        save_json(DEVNAMES, out)
+    return 200, {"ok": True, "names": out}
+
+
+# Parts of the web panel hidden in the settings tab, for every browser. Display only: the feature itself keeps working.
+HIDE = E + "/hide.json"
+HIDE_KEYS = ("map", "health", "modems", "tunnels", "events", "ks", "ip6", "snap", "core")
+
+
+def hide_get():
+    v = load(HIDE, [])
+    return [k for k in HIDE_KEYS if isinstance(v, list) and k in v]
+
+
+def hide_save(b):   # {key, hide: true|false}: one part at a time, so two open browsers do not undo each other
+    k = b.get("key")
+    if k not in HIDE_KEYS or not isinstance(b.get("hide"), bool):
+        return 400, {"ok": False, "error": "key = %s, hide = true|false" % "|".join(HIDE_KEYS)}
+    with FILE_LOCK:
+        save_json(HIDE, [x for x in HIDE_KEYS if (b["hide"] if x == k else x in hide_get())])
+    return 200, {"ok": True, "hide": hide_get()}
+
+
+# First-login wizard of the web panel. install.sh writes this file on a new server only: "pass" until the first password change, then
+# "rest" until the wizard is finished. No file (every server that was set up before) = no wizard.
+SETUP = E + "/setup"
+
+
+def setup_get():
+    try:
+        return open(SETUP).read().strip()
+    except OSError:
+        return ""
+
+
+def setup_done():
+    if setup_get() == "pass":
+        return 409, {"ok": False, "error": "اول رمز پنل را عوض کنید"}
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(SETUP)
+    return 200, {"ok": True}
+
+
+def prefer_get():
+    try:
+        v = open(E + "/prefer").read().strip()
+    except OSError:
+        v = ""
+    return v if v in LINES.values() else next(iter(LINES.values()))
+
+
+def backup():
+    rt = None   # no router connected: the file has no router part, and restore leaves the router out
+    if NET.get("router"):
+        code, r = router_call("lists", timeout=30)
+        if code != 200:
+            return code, {"ok": False, "error": "router lists: %s" % r.get("error")}
+        rt = {"tunnel": r.get("tunnel") or "", "lists": r.get("lists") or [], "dns": r.get("dns") or {}}
+    b = {"kind": BK_KIND, "version": 1, "t": int(time.time()), "prefer": prefer_get(), "hide": hide_get(), "srvtests": load(SRVTESTS, []),
+         "router": rt}
+    for k, f, t in BK_FILES:
+        b[k] = load(E + "/" + f, t())
+    return 200, b
+
+
+def bk_errors(b):
+    """What makes a backup file unusable (empty list = it can be restored)."""
+    if not isinstance(b, dict) or b.get("kind") != BK_KIND or b.get("version") != 1:
+        return ["not a settings backup of this panel"]
+    err = [k + ": missing or wrong type" for k, _, t in BK_FILES if not isinstance(b.get(k), t)]
+    r = b.get("router", "")
+    if r is not None and not (isinstance(r, dict) and isinstance(r.get("lists"), list) and isinstance(r.get("dns"), dict) and isinstance(r.get("tunnel"), str)):
+        err.append("router: missing or wrong type")
+    if b.get("prefer") not in LINES.values():
+        err.append("prefer: no such line here")
+    if not isinstance(b.get("hide", []), list) or any(k not in HIDE_KEYS for k in b.get("hide", [])):   # not in older files
+        err.append("hide: unknown part of the panel")
+    try:   # not in older files
+        ids = [srvtest_clean(t)["id"] for t in b.get("srvtests", [])]
+        if len(set(ids)) != len(ids) or not all(re.match(r"^t\d+$", i) for i in ids):
+            err.append("srvtests: bad id")
+    except (ValueError, TypeError, AttributeError) as e:
+        err.append("srvtests: %s" % e)
+    if not err and r and not re.match(r"^[A-Za-z0-9_-]{0,24}$", r["tunnel"]):   # empty: a router without a default tunnel yet
+        err.append("router: bad default tunnel")
+    if err:
+        return err
+    d = lambda x: x if isinstance(x, dict) else {}
+    err += ["subscription %s: bad name or url" % str(d(s).get("name"))[:30] for s in b["subs"]
+            if not (NAME_RE.match(str(d(s).get("name", ""))) and URL_RE.match(str(d(s).get("url", ""))))]
+    err += ["manual node %s: bad id or link" % str(d(m).get("name"))[:30] for m in b["manual"]
+            if not (re.match(r"^m\d+$", str(d(m).get("id", ""))) and d(m).get("name") and LINK_RE.match(str(d(m).get("link", ""))))]
+    ports = b["ports"]
+    err += ["port of %s" % str(t)[:30] for t, p in ports.items() if not (TUN_ID_RE.match(t) and isinstance(p, int) and 1024 < p < 65536)]
+    if len(set(ports.values())) != len(ports):
+        err.append("ports: one port for two tunnels")
+    for t, c in b["tunnels"].items():
+        refs = (d(c).get("backup") or []) + ([d(c)["web_only"]] if d(c).get("web_only") else [])
+        if t not in ports or not isinstance(c, dict) or any(x not in ports for x in refs):
+            err.append("tunnel %s: no port, or a backup / web_only tunnel that does not exist" % str(t)[:30])
+    err += ["socks login of %s" % str(t)[:30] for t, a in b["listeners"].items()
+            if t not in ports or not (CRED_RE.match(str(d(a).get("user", ""))) and CRED_RE.match(str(d(a).get("pass", ""))))]
+    err += ["router list %s" % str(d(l).get("name"))[:30] for l in (r or {}).get("lists", [])
+            if not (LIST_NAME_RE.match(str(d(l).get("name", ""))) and isinstance(d(l).get("entries"), list))]
+    return err[:20]
+
+
+def bk_diff(cur, new):
+    """Per section the keys added, removed and changed by the backup (values are never returned: they hold secrets)."""
+    by = lambda lst: {str(x.get("name")): x for x in lst}
+    res = []
+
+    def sec(name, a, b):
+        res.append({"name": name, "added": sorted(k for k in b if k not in a), "removed": sorted(k for k in a if k not in b),
+                    "changed": sorted(k for k in b if k in a and a[k] != b[k])})
+    sec("subs", by(cur["subs"]), by(new["subs"]))
+    sec("manual", by(cur["manual"]), by(new["manual"]))
+    for k in ("tunnels", "ports", "listeners"):
+        sec(k, cur[k], new[k])
+    sec("prefer", {"prefer": cur["prefer"]}, {"prefer": new["prefer"]})
+    sec("hide", dict.fromkeys(cur["hide"]), dict.fromkeys(new.get("hide", cur["hide"])))
+    sec("srvtests", by(cur["srvtests"]), by(new.get("srvtests", cur["srvtests"])))
+    cr, nr = cur["router"], new["router"]
+    if not cr or not nr:
+        return [s for s in res if s["added"] or s["removed"] or s["changed"]]
+    sec("lists", by(cr["lists"]), by(nr["lists"]))
+    both = [l["name"] for l in cr["lists"] if l["name"] in by(nr["lists"])]
+    if both != [l["name"] for l in nr["lists"] if l["name"] in both]:
+        res[-1]["changed"].append("order")
+    sec("router", {"dns": cr["dns"], "tunnel": cr["tunnel"]}, {"dns": nr["dns"], "tunnel": nr["tunnel"]})
+    return [s for s in res if s["added"] or s["removed"] or s["changed"]]
+
+
+def restore(b, apply):
+    err = bk_errors(b)
+    if err:
+        return 400, {"ok": False, "error": "؛ ".join(err)}
+    code, cur = backup()
+    if code != 200:
+        return code, cur
+    diff = bk_diff(cur, b)
+    if not apply or not diff:
+        return 200, {"ok": True, "diff": diff, "t": b.get("t")}
+    if not RESTORE_LOCK.acquire(blocking=False):
+        return 409, {"ok": False, "error": "a restore is running"}
+    try:
+        save_json(S + "/restore-pre-%d.json" % cur["t"], cur)
+        steps = ["current settings kept in %s/restore-pre-%d.json" % (S, cur["t"])]
+        if cur["router"]:
+            c, r = router_call("snapshot", timeout=100, post=True, base=RPANEL_URL)
+            if c not in (200, 409):   # 409: no Proxmox host set, the router has no snapshots
+                return 502, {"ok": False, "error": "router snapshot failed, nothing was changed: %s" % r.get("error"), "steps": steps}
+            steps.append((r.get("output") or "router snapshot").strip() if c == 200 else "no router snapshot (no Proxmox host set)")
+        errs = []
+        if any(b[k] != cur[k] for k, _, _ in BK_FILES) or b["prefer"] != cur["prefer"]:
+            with FILE_LOCK:
+                for k, f, _ in BK_FILES:
+                    if b[k] != cur[k]:
+                        save_json(E + "/" + f, b[k])
+                with open(E + "/prefer", "w") as f:
+                    print(b["prefer"], file=f)
+            CTRL["repick"].update(t for t in b["tunnels"] if b["tunnels"][t] != cur["tunnels"].get(t))
+            ok, log = run_build()
+            steps.append("server build: " + ("ok" if ok else "failed"))
+            if not ok:
+                return 500, {"ok": False, "error": "build failed, the router was not changed: " + log, "steps": steps}
+            if cur["router"]:
+                c, r = router_sync()
+                steps.append("tunnels synced to the router" if c == 200 else "router sync: %s" % r.get("error"))
+                if c != 200:
+                    errs.append("router sync")
+        if sorted(b.get("hide", cur["hide"])) != sorted(cur["hide"]):
+            with FILE_LOCK:
+                save_json(HIDE, b["hide"])
+            steps.append("hidden parts of the panel: ok")
+        if b.get("srvtests", cur["srvtests"]) != cur["srvtests"]:
+            with FILE_LOCK:
+                save_json(SRVTESTS, b["srvtests"])
+            steps.append("server tests: ok")
+        nr = b["router"] if cur["router"] else None
+        cr = cur["router"] if nr else {"lists": []}
+        nr = nr or {"lists": []}
+        cl, order = {l["name"]: l for l in cr["lists"]}, [l["name"] for l in cr["lists"]]
+        names = [l["name"] for l in nr["lists"]]
+
+        def rcall(what, action, qs="", body=None):
+            c, r = router_call(action, qs, body, timeout=90)
+            steps.append(what + (": ok" if c == 200 else ": %s" % r.get("error")))
+            if c != 200:
+                errs.append(what)
+            return c == 200
+        for n in [x for x in order if x not in names]:
+            if rcall("list %s deleted" % n, "list_delete", "name=" + n):
+                order.remove(n)
+        for i, l in enumerate(nr["lists"]):
+            n = l["name"]
+            if cl.get(n) != l:
+                ok = rcall("list %s saved" % n, "list_save", body=dict(l, index=i))
+            elif order.index(n) != i:
+                ok = rcall("list %s moved" % n, "list_move", "name=%s&to=%d" % (n, i))
+            else:
+                continue
+            if ok:
+                order = [x for x in order if x != n]
+                order.insert(min(i, len(order)), n)
+        if nr.get("dns") != cr.get("dns"):
+            rcall("router DNS", "dns_save", body=nr["dns"])
+        if nr.get("tunnel") and nr["tunnel"] != cr["tunnel"]:
+            rcall("default tunnel " + nr["tunnel"], "set_tunnel", "cc=" + nr["tunnel"])
+        ctrl_event("", "تنظیمات از فایل پشتیبان بازگردانی شد" + (" (با خطا)" if errs else ""))
+        return 200, {"ok": True, "steps": steps, "failed": errs}
+    finally:
+        RESTORE_LOCK.release()
+
+
+HEALTH_UNITS = ("nucpanel-v2ray", "nucpanel-v2ray-api", "nucpanel-v2ray-update.timer")
+
+
+def health():
+    """GET /health (phase 3 health card): services, resources and versions of the tunnel server, plus the router's own health
+    (nucpanel a=health), nuctun status and its geo files. The panel turns these into red items with a reason."""
+    def mtime(p):
+        try:
+            return int(os.path.getmtime(p))
+        except OSError:
+            return 0
+
+    def sysd(*a):
+        return subprocess.run(["systemctl", *a], capture_output=True, text=True, timeout=10).stdout.split()
+
+    with ThreadPoolExecutor(3) as ex:
+        rh = ex.submit(router_call, "health", timeout=20, post=False, base=RPANEL_URL)
+        rs = ex.submit(router_call, "status", timeout=20)
+        rg = ex.submit(router_call, "geo", timeout=20)
+        mem = {}
+        for line in open("/proc/meminfo"):
+            k, v = line.split(":", 1)
+            mem[k] = int(v.split()[0])
+        fs = os.statvfs("/")
+        upd = dict(x.split("=", 1) for x in sysd("show", "--timestamp=unix", "-p", "Result,ExecMainStartTimestamp,ExecMainExitTimestamp",
+                                                    "nucpanel-v2ray-update.service") if "=" in x)
+        ct = {"services": dict(zip(HEALTH_UNITS, sysd("is-active", *HEALTH_UNITS))),
+              "mem": {"total": mem.get("MemTotal", 0), "avail": mem.get("MemAvailable", 0)},
+              "disk": {"total": fs.f_blocks * fs.f_frsize // 1024, "used": (fs.f_blocks - fs.f_bfree) * fs.f_frsize // 1024},
+              "load": " ".join("%.2f" % x for x in os.getloadavg()), "uptime": int(float(open("/proc/uptime").read().split()[0])),
+              "xray": core_ver(XRAY), "geo": {f: mtime("/usr/local/share/xray/%s.dat" % f) for f in ("geoip", "geosite")},
+              "subs": {s["name"]: mtime(S + "/ob.%s.json" % s["name"]) for s in sub_list() if s.get("enabled", True)},
+              "update": {"result": upd.get("Result", ""), "start": int(upd.get("ExecMainStartTimestamp", "@0")[1:] or 0),
+                         "end": int(upd.get("ExecMainExitTimestamp", "@0")[1:] or 0)}}
+        res = {"ok": True, "t": int(time.time()), "ct": ct}
+        for k, f in (("router", rh), ("nuctun", rs), ("rgeo", rg)):
+            code, r = f.result()
+            res[k] = r if code == 200 else {"error": r.get("error") or "HTTP %d" % code}
+    n = res["nuctun"]   # only what the card needs (status also carries modems, speeds, lists)
+    if "error" not in n:
+        res["nuctun"] = {"running": n.get("running"), "tunnel": n.get("tunnel"), "redirect": n.get("redirect")}
+    g = res["rgeo"]
+    if "error" not in g:
+        res["rgeo"] = {"files": g.get("files"), "last": g.get("last")}
+    return res
+
+
+def check_pass(pw):
+    try:
+        kind, salt, h = open(E + "/panel.pass").read().strip().split("$")
+        calc = hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt), n=2 ** 14, r=8, p=1, dklen=32).hex()
+        return kind == "scrypt" and hmac.compare_digest(calc, h)
+    except Exception:
+        return False
+
+
+def write_pass(pw):
+    salt = os.urandom(16)
+    h = hashlib.scrypt(pw.encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32).hex()
+    tmp = E + "/panel.pass.new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("scrypt$%s$%s\n" % (salt.hex(), h))
+    os.replace(tmp, E + "/panel.pass")
+
+
+def set_pass(pw=None):
+    """CLI: v2ray-api --setpass [password]. Without a password a random one is made and written to /root/v2ray-panel-login.txt (600)."""
+    gen = pw is None
+    if gen:
+        pw = secrets.token_urlsafe(9)
+    write_pass(pw)
+    if gen:
+        fd = os.open("/root/v2ray-panel-login.txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write("user: admin\npassword: %s\nhttp://%s:%d/app/\n" % (pw, *BIND))
+        print("password written to /root/v2ray-panel-login.txt (read it, then delete the file)")
+    else:
+        print("password changed")
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype, extra=()):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def reply(self, code, obj, extra=()):
+        self.send(code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8", extra)
+
+    def session(self):
+        m = re.search(r"(?:^|;\s*)np_sid=([A-Za-z0-9_-]{20,64})", self.headers.get("Cookie", ""))
+        if m and SESSIONS.get(sid_key(m.group(1)), 0) > time.time():
+            return m.group(1)
+        return None
+
+    def authed(self, post=False):
+        if self.headers.get("Authorization", "") == "Bearer " + TOKEN:
+            return True
+        if self.session():
+            # cookie sessions: a POST needs the custom header (a cross-site form cannot send it)
+            if not post or self.headers.get("X-Requested-With") == "nucpanel":
+                return True
+        self.reply(401 if not post else 403, {"ok": False, "error": "login required"})
+        return False
+
+    def body(self, limit=65536):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > limit:
+            raise ValueError("body too large")
+        try:
+            b = json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            raise ValueError("bad JSON body")
+        if not isinstance(b, dict):
+            raise ValueError("JSON object expected")
+        return b
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        path = u.path
+        if path in ("/", "/app"):
+            self.send(302, b"", "text/plain", [("Location", "/app/")])
+            return
+        if path in ("/favicon.ico", "/favicon.svg"):
+            path = "/app/favicon.svg"
+        if path.startswith("/app/"):
+            name = path[5:] or "index.html"
+            if name not in MIME:
+                self.reply(404, {"ok": False, "error": "not found"})
+                return
+            try:
+                with open(WEB + "/" + name, "rb") as f:
+                    self.send(200, f.read(), MIME[name], [("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'")])
+            except OSError:
+                self.reply(404, {"ok": False, "error": "not found"})
+            return
+        if path == "/whoami":
+            self.reply(200, {"ok": bool(self.session())})
+            return
+        if not self.authed():
+            return
+        routes = {"/status": status, "/tcping": tcping, "/subs": subs, "/subscriptions": subscriptions, "/nodes": nodes, "/job": job_status,
+                  "/tunnels": tunnels, "/core": core, "/health": health, "/lines": lines_get, "/devnames": devnames_get}
+        if path.startswith("/router/") and path[8:] in ROUTER_GET:
+            if not qs_ok(u.query):
+                return self.reply(400, {"ok": False, "error": "bad query"})
+            code, r = router_call(path[8:], u.query, timeout=150 if path[8:] == "probe_all" else 40)
+            return self.reply(code, r)
+        if path.startswith("/rpanel/") and path[8:] in RPANEL_GET:
+            if not qs_ok(u.query):
+                return self.reply(400, {"ok": False, "error": "bad query"})
+            code, r = router_call(path[8:], u.query, timeout=40, post=False, base=RPANEL_URL)
+            return self.reply(code, r)
+        if path == "/ipowner":
+            return self.reply(200, ipowner(u.query))
+        if path in ("/stats", "/history"):
+            return self.reply(200, (hist_stats if path == "/stats" else hist_one)(u.query))
+        if path in routes:
+            self.reply(200, routes[path]())
+        elif path == "/node/link":
+            code, r = node_link(parse_qs(u.query).get("tag", [""])[0])
+            self.reply(code, r)
+        elif path == "/backup":
+            code, r = backup()
+            if code != 200:
+                return self.reply(code, r)
+            name = "nucpanel-v2ray-backup-%s.json" % time.strftime("%Y%m%d-%H%M", time.localtime(r["t"]))
+            self.send(200, json.dumps(r, ensure_ascii=False, indent=1).encode(), "application/json; charset=utf-8",
+                      [("Content-Disposition", 'attachment; filename="%s"' % name)])
+        elif path == "/srvtest":
+            self.reply(200, srvtest_get())
+        elif path == "/tcping/force":
+            _TC["t"] = 0
+            self.reply(200, tcping())
+        else:
+            self.reply(404, {"ok": False, "error": "unknown path"})
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        path = u.path
+        try:
+            if path == "/login":
+                return self.login()
+            if path == "/logout":
+                sid = self.session()
+                if sid:
+                    SESSIONS.pop(sid_key(sid), None)
+                    sessions_changed()
+                return self.reply(200, {"ok": True}, [("Set-Cookie", "np_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
+            if not self.authed(post=True):
+                return
+            if path == "/passwd":
+                return self.passwd()
+            if path == "/prefer":
+                return self.prefer(parse_qs(u.query).get("line", [""])[0])
+            if path.startswith("/router/") and (path[8:] in ROUTER_POST or path[8:] == "v2_sync"):
+                if not qs_ok(u.query):
+                    return self.reply(400, {"ok": False, "error": "bad query"})
+                if path[8:] == "v2_sync":
+                    code, r = router_sync()
+                else:
+                    b = self.body()
+                    code, r = router_call(path[8:], u.query, b if path[8:] in BODY_ACTIONS else None, timeout=90)
+                return self.reply(code, r)
+            if path.startswith("/rpanel/") and path[8:] in RPANEL_POST:
+                if not qs_ok(u.query):
+                    return self.reply(400, {"ok": False, "error": "bad query"})
+                b = self.body()
+                code, r = router_call(path[8:], u.query, b if path[8:] in BODY_ACTIONS else None, timeout=100, post=True, base=RPANEL_URL)
+                return self.reply(code, r)
+            if path in ("/restore/check", "/restore/apply"):   # a backup with long router lists is larger than other bodies
+                return self.reply(*restore(self.body(4 << 20).get("backup"), path == "/restore/apply"))
+            b = self.body()
+            if path.startswith("/sub/") and path[5:] in ("add", "edit", "delete", "via"):
+                code, r = sub_edit(path[5:], b)
+            elif path.startswith("/node/") and path[6:] in ("add", "edit", "rename", "delete"):
+                code, r = manual_edit(path[6:], b)
+            elif path == "/node/test":
+                code, r = node_test(b)
+            elif path.startswith("/tunnel/") and path[8:] in ("save", "delete", "manual"):
+                code, r = tunnel_edit(path[8:], b)
+            elif path == "/tunnel/test":
+                code, r = tunnel_test(b)
+            elif path == "/tunnel/kill":
+                code, r = tunnel_kill(b)
+            elif path == "/job/start":
+                code, r = job_start(b)
+            elif path == "/core/check":
+                code, r = core_check(b)
+            elif path == "/srvtest":
+                code, r = srv_test(b)
+            elif path in ("/srvtest/save", "/srvtest/delete"):
+                code, r = srvtest_edit(path[9:], b)
+            elif path == "/devnames":
+                code, r = devnames_save(b)
+            elif path == "/hide":
+                code, r = hide_save(b)
+            elif path == "/setup/done":
+                code, r = setup_done()
+            elif path == "/routerlink":
+                code, r = router_link(b)
+            elif path == "/lines/save":
+                code, r = lines_save(b)
+            elif path == "/lines/confirm":
+                code, r = lines_confirm()
+            else:
+                code, r = 404, {"ok": False, "error": "unknown path"}
+            self.reply(code, r)
+        except ValueError as e:
+            self.reply(400, {"ok": False, "error": str(e)})
+        except Exception as e:
+            self.reply(500, {"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+
+    def throttled(self):
+        ip, now = self.client_address[0], time.time()
+        FAILS[ip] = [t for t in FAILS.get(ip, []) if now - t < 300]
+        if len(FAILS[ip]) >= 5:
+            self.reply(429, {"ok": False, "error": "تلاش نادرست زیاد بود؛ چند دقیقه بعد دوباره امتحان کنید"})
+            return True
+        return False
+
+    def failed(self, msg):
+        FAILS.setdefault(self.client_address[0], []).append(time.time())
+        time.sleep(1)
+        self.reply(403, {"ok": False, "error": msg})
+
+    def passwd(self):
+        """Change the panel password: only from a cookie session, needs the current password; other sessions are logged out."""
+        sid = self.session()
+        if not sid:
+            return self.reply(403, {"ok": False, "error": "فقط از پنل وارد شده"})
+        if self.throttled():
+            return
+        b = self.body()
+        old, new = str(b.get("old", "")), str(b.get("new", ""))
+        if not check_pass(old):
+            return self.failed("رمز فعلی نادرست است")
+        if not 8 <= len(new) <= 128 or new.strip() != new:
+            return self.reply(400, {"ok": False, "error": "رمز تازه باید ۸ تا ۱۲۸ نویسه باشد، بی فاصله در آغاز و پایان"})
+        if new == old:
+            return self.reply(400, {"ok": False, "error": "رمز تازه با رمز فعلی یکی است"})
+        with FILE_LOCK:
+            write_pass(new)
+            if setup_get():
+                with open(SETUP, "w") as f:
+                    print("rest", file=f)
+        sessions_changed(keep=sid)
+        self.reply(200, {"ok": True})
+
+    def login(self):
+        now = time.time()
+        if self.throttled():
+            return
+        b = self.body()
+        if b.get("user") == "admin" and check_pass(str(b.get("pass", ""))):
+            sid = secrets.token_urlsafe(30)
+            SESSIONS[sid_key(sid)] = now + SESSION_TTL
+            sessions_changed()
+            return self.reply(200, {"ok": True}, [("Set-Cookie", "np_sid=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Strict" % (sid, SESSION_TTL))])
+        self.failed("نام کاربری یا رمز نادرست است")
+
+    def prefer(self, line):
+        """Preferred modem without waiting: the watcher reads the line of every tunnel from groups.json (pri), so it
+        moves them at once; the xray config (leastLoad costs, the fallback without a pin) follows in the background,
+        applied live. The build reads the stored line, so a full update running now cannot undo this."""
+        pri = line_n(line)
+        if pri is None:
+            return self.reply(400, {"ok": False, "error": "POST /prefer?line=" + "|".join(LINES.values())})
+        try:
+            with CTRL["lock"]:
+                with open(E + "/prefer", "w") as f:
+                    print(line, file=f)
+                cfg, groups = tunnels_cfg(), load(X + "/groups.json", {})
+                for tid, g in groups.items():
+                    if (cfg.get(tid) or {}).get("line", "auto") not in LINES.values():
+                        g["pri"] = pri
+                        g["lines"] = [pri] if g.get("strict") and not g.get("both") else [pri] + [int(n) for n in LINES if int(n) != pri]
+                save_json(X + "/groups.json", groups)
+        except Exception as e:
+            return self.reply(500, {"ok": False, "error": str(e)})
+        CTRL["wake"].set()
+        threading.Thread(target=run_build, daemon=True).start()
+        self.reply(200, {"ok": True, "prefer": line})
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--sync":   # push the tunnel list to nuctun on the router once
+        c, r = router_sync()
+        print(c, json.dumps({k: v for k, v in r.items() if k != "names"}, ensure_ascii=False))
+        sys.exit(0 if c == 200 else 1)
+    if len(sys.argv) > 1 and sys.argv[1] == "--setpass":
+        set_pass(sys.argv[2] if len(sys.argv) > 2 else None)
+        sys.exit(0)
+    TOKEN = open(E + "/panel.token").read().strip()
+    if len(TOKEN) < 20:
+        sys.exit("panel.token missing or too short")
+    migrate_subs()
+    threading.Thread(target=lines_wait, daemon=True).start()   # a change that was not confirmed before a restart
+    CTRL["events"] = (load(EVENTS_FILE, []) or [])[-200:]
+    SESSIONS.update({k: v for k, v in (load(SESSIONS_FILE, {}) or {}).items() if isinstance(v, (int, float)) and v > time.time()})
+    threading.Thread(target=watcher, daemon=True).start()
+    threading.Thread(target=devauto_loop, daemon=True).start()
+    threading.Thread(target=ipasn_loop, daemon=True).start()
+    ThreadingHTTPServer(BIND, H).serve_forever()

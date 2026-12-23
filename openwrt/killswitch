@@ -1,0 +1,361 @@
+#!/bin/sh
+# killswitch: listed services (Claude, ChatGPT, Gemini, ...) may leave OpenWrt
+# only through the Passwall2 tunnel, never directly from an Iranian modem IP.
+#
+# Passwall2 sends proxied LAN traffic to xray by REDIRECT / TPROXY, so it is
+# delivered locally and never crosses the forward hook. Whatever reaches the
+# forward hook towards a guarded address is a leak (Passwall2 stopped, crashed,
+# restarting, or a client that bypasses it) and is rejected. The output hook
+# rejects router-originated connections to guarded addresses that were not
+# redirected into xray, e.g. a shunt rule set to "direct".
+#
+# Rules live in table inet fw4 through a firewall include (/etc/killswitch.nft),
+# so they load with the firewall at boot and survive Passwall2 restarts. No
+# daemon, no polling.
+#
+# Every service is a group in /etc/config/killswitch:
+#   config group 'claude'
+#     option name 'Claude'
+#     option enabled '1'
+#     option rule 'IR_Claude'     Passwall2 shunt rule of the service (optional)
+#     option timeout '1d'         lifetime of learned addresses
+#     list domain 'claude.ai'     dnsmasq adds every resolved address (nftset)
+#     list cidr4 '160.79.104.0/23'  ranges owned by the service only
+#     list cidr6 '2607:6bc0::/48'
+# Services behind a shared CDN (ChatGPT on Cloudflare, Gemini on Google) get
+# domains only: a CDN range would also block Iranian sites that go direct.
+#
+# Usage: killswitch install | apply | on <group> | off <group> | status | refresh
+
+CFG=killswitch
+NFT_FILE=/etc/killswitch.nft
+BATCH=/tmp/killswitch.batch
+LAN_DEV=br-lan
+
+log() { logger -t killswitch "$*"; echo "$*"; }
+
+ensure_config() {
+	[ -f /etc/config/$CFG ] && return 0
+	cat > /etc/config/$CFG <<'EOF'
+config group 'claude'
+	option name 'Claude'
+	option enabled '0'
+	option rule 'IR_Claude'
+	option timeout '1d'
+	list domain 'claude.ai'
+	list domain 'claude.com'
+	list domain 'anthropic.com'
+	list domain 'claudeusercontent.com'
+	list cidr4 '160.79.104.0/23'
+	list cidr6 '2607:6bc0::/48'
+	list cidr6 '2607:6bc0:11::/48'
+
+config group 'chatgpt'
+	option name 'ChatGPT'
+	option enabled '0'
+	option timeout '1d'
+	list domain 'chatgpt.com'
+	list domain 'chat.com'
+	list domain 'openai.com'
+	list domain 'oaistatic.com'
+	list domain 'oaiusercontent.com'
+	list domain 'sora.com'
+
+config group 'gemini'
+	option name 'Gemini'
+	option enabled '0'
+	option timeout '1d'
+	list domain 'gemini.google.com'
+	list domain 'bard.google.com'
+	list domain 'aistudio.google.com'
+	list domain 'makersuite.google.com'
+	list domain 'generativelanguage.googleapis.com'
+	list domain 'notebooklm.google.com'
+EOF
+	# first kill switch version (2026-11-21): keep its on/off choice
+	if [ "$(uci -q get claudeks.main.enabled)" = "0" ]; then
+		uci set $CFG.claude.enabled=0
+		uci commit $CFG
+	fi
+}
+
+groups() { uci -q show $CFG | sed -n "s/^$CFG\.\([a-z0-9_]*\)=group$/\1/p"; }
+get() { uci -q get $CFG.$1.$2; }
+enabled() { [ "$(get $1 enabled)" = "1" ]; }
+join() { echo "$*" | sed 's/ /, /g'; }
+
+# Set declarations of every group (also disabled ones, so dnsmasq keeps
+# learning and switching on is instant).
+print_sets() {
+	local g c4 c6 t
+	for g in $(groups); do
+		c4=$(get $g cidr4)
+		c6=$(get $g cidr6)
+		t=$(get $g timeout)
+		[ -n "$t" ] || t=1d
+		printf '\tset ks_%s_d4 {\n\t\ttype ipv4_addr\n\t\tflags timeout\n\t\ttimeout %s\n\t}\n' $g $t
+		printf '\tset ks_%s_d6 {\n\t\ttype ipv6_addr\n\t\tflags timeout\n\t\ttimeout %s\n\t}\n' $g $t
+		printf '\tset ks_%s_s4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n' $g
+		[ -n "$c4" ] && printf '\t\telements = { %s }\n' "$(join $c4)"
+		printf '\t}\n'
+		printf '\tset ks_%s_s6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n' $g
+		[ -n "$c6" ] && printf '\t\telements = { %s }\n' "$(join $c6)"
+		printf '\t}\n'
+	done
+}
+
+# Each set gets two rules. The first rejects TCP packets without SYN and has
+# no counter: they are late ACK/FIN/RST packets of connections that went
+# through the tunnel and were already closed (conntrack forgot them, so they
+# reach the forward hook). They are not new connections and fw4 would drop
+# them anyway; counting them gave a "blocked 1 packet" event every few minutes
+# for Gemini, whose learned addresses are Google front-ends shared with all
+# Google services. The second rule counts and rejects everything else: TCP SYN,
+# UDP (QUIC) and the rest, i.e. real attempts to connect outside the tunnel
+# (ICMP never gets here, see ICMP_RULE).
+# The "packets" counters of rules commented "ks:<group>" are the blocked count.
+# $1 = forward | output
+print_rules() {
+	local g m s
+	for g in $(groups); do
+		enabled $g || continue
+		if [ "$1" = forward ]; then m="iifname \"$LAN_DEV\""; else m="oifname != \"lo\""; fi
+		for s in s4 d4; do
+			printf '\t\t%s ip daddr @ks_%s_%s tcp flags & syn == 0 reject with icmpx type admin-prohibited comment "ks:%s:late"\n' "$m" $g $s $g
+			printf '\t\t%s ip daddr @ks_%s_%s counter reject with icmpx type admin-prohibited comment "ks:%s"\n' "$m" $g $s $g
+		done
+		for s in s6 d6; do
+			printf '\t\t%s ip6 daddr @ks_%s_%s tcp flags & syn == 0 reject with icmpx type admin-prohibited comment "ks:%s:late"\n' "$m" $g $s $g
+			printf '\t\t%s ip6 daddr @ks_%s_%s counter reject with icmpx type admin-prohibited comment "ks:%s"\n' "$m" $g $s $g
+		done
+	done
+}
+
+HOOK_FWD='type filter hook forward priority filter - 1; policy accept;'
+HOOK_OUT='type filter hook output priority filter + 10; policy accept;'
+
+# ICMP is let through first: Passwall2 never tunnels it, so a ping to an
+# address in a set (Gemini's are Google front-ends shared with google.com)
+# was always rejected and reported as a leak, although a ping carries no
+# service data. "accept" only ends these chains; the fw4 chains still decide.
+ICMP_RULE='meta l4proto { icmp, ipv6-icmp } accept comment "ks-icmp"'
+
+print_chains() {
+	printf '\tchain ks_forward {\n\t\t%s\n' "$HOOK_FWD"
+	printf '\t\t%s\n' "$ICMP_RULE"
+	print_rules forward
+	printf '\t}\n\tchain ks_output {\n\t\t%s\n' "$HOOK_OUT"
+	printf '\t\t%s\n' "$ICMP_RULE"
+	print_rules output
+	printf '\t}\n'
+}
+
+# Firewall include (position table-append: inside "table inet fw4 { }")
+write_include() {
+	{
+		echo "# generated by /usr/sbin/killswitch, do not edit (config: /etc/config/$CFG)"
+		print_sets
+		print_chains
+	} > $NFT_FILE.tmp && mv $NFT_FILE.tmp $NFT_FILE
+}
+
+# Bring the running ruleset in line with the config in one atomic nft batch,
+# without reloading the whole firewall. Learned addresses are kept.
+live_apply() {
+	local g
+	{
+		echo "table inet fw4 {"
+		print_sets
+		echo "	chain ks_forward { $HOOK_FWD }"
+		echo "	chain ks_output { $HOOK_OUT }"
+		echo "}"
+		echo "flush chain inet fw4 ks_forward"
+		echo "flush chain inet fw4 ks_output"
+		for g in $(groups); do
+			echo "flush set inet fw4 ks_${g}_s4"
+			echo "flush set inet fw4 ks_${g}_s6"
+		done
+		echo "table inet fw4 {"
+		print_sets
+		print_chains
+		echo "}"
+	} > $BATCH
+	nft -f $BATCH
+	local rc=$?
+	rm -f $BATCH
+	return $rc
+}
+
+# dhcp ipset section per group: dnsmasq (and the copy Passwall2 makes of its
+# config) adds every resolved address to ks_<group>_d4 / _d6.
+# Returns 0 when the dnsmasq config changed.
+sync_dns() {
+	local before after g d s
+	before=$(uci -q show dhcp | grep -E "^dhcp\.(ks_|claude_dns)|use-application-dns")
+	for s in $(uci -q show dhcp | sed -n 's/^dhcp\.\(ks_[a-z0-9_]*\)=ipset$/\1/p') claude_dns; do
+		uci -q delete dhcp.$s
+	done
+	for g in $(groups); do
+		[ -n "$(get $g domain)" ] || continue
+		uci set dhcp.ks_$g=ipset
+		uci add_list dhcp.ks_$g.name=ks_${g}_d4
+		uci add_list dhcp.ks_$g.name=ks_${g}_d6
+		uci set dhcp.ks_$g.table=fw4
+		uci set dhcp.ks_$g.table_family=inet
+		for d in $(get $g domain); do uci add_list dhcp.ks_$g.domain="$d"; done
+	done
+	# Firefox switches its automatic DNS-over-HTTPS off for this canary domain,
+	# so its lookups stay with the router (and fill the sets).
+	if ! uci -q get dhcp.@dnsmasq[0].address | grep -q "use-application-dns.net"; then
+		uci add_list dhcp.@dnsmasq[0].address='/use-application-dns.net/'
+	fi
+	after=$(uci -q show dhcp | grep -E "^dhcp\.(ks_|claude_dns)|use-application-dns")
+	if [ "$before" = "$after" ]; then
+		uci revert dhcp
+		return 1
+	fi
+	uci commit dhcp
+	return 0
+}
+
+# dnsmasq changed: reload it, and restart Passwall2 / the nuctun client dnsmasq (copies of the main
+# config) so they learn the new nftset lines.
+reload_dns() {
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1
+	if [ -f /tmp/nuctun/dnsmasq.pid ] && kill -0 "$(cat /tmp/nuctun/dnsmasq.pid)" 2>/dev/null; then
+		sh /etc/nuctun/nuctun-ctl.sh dns_reload >/dev/null 2>&1
+	fi
+	if pgrep -f "passwall2/bin/xray" >/dev/null 2>&1; then
+		log "restarting Passwall2 for the new DNS sets"
+		/etc/init.d/passwall2 restart >/dev/null 2>&1 </dev/null
+	fi
+}
+
+# Resolve the domains through the DNS that LAN clients use (Passwall2's own
+# dnsmasq when it runs) so the learned sets fill now.
+refresh() {
+	local port g d
+	port=$(sed -n 's/^port=//p' /tmp/etc/passwall2/acl/acl_default_dnsmasq.conf 2>/dev/null | tail -n 1)
+	pgrep -f acl_default_dnsmasq >/dev/null 2>&1 || port=53
+	# nuctun's client dnsmasq (nftset lines included) when it runs
+	if [ -f /tmp/nuctun/dnsmasq.pid ] && kill -0 "$(cat /tmp/nuctun/dnsmasq.pid)" 2>/dev/null; then port=2104; fi
+	[ -n "$port" ] || port=53
+	for g in $(groups); do
+		for d in $(get $g domain); do
+			dig +short +time=2 +tries=1 -p "$port" @127.0.0.1 A "$d" >/dev/null 2>&1
+			dig +short +time=2 +tries=1 -p "$port" @127.0.0.1 AAAA "$d" >/dev/null 2>&1
+		done
+	done
+}
+
+count_set() {
+	nft list set inet fw4 "$1" 2>/dev/null | sed -n '/elements/,/}/p' | tr ',' '\n' |
+		grep -c -E '[0-9a-f][.:][0-9a-f]'
+}
+
+# Learned addresses that Passwall2 itself sends direct (its "return" sets):
+# a site that shares them is blocked by this kill switch too.
+overlap() {
+	local ip s n=0 sets
+	nft list table inet passwall2 >/dev/null 2>&1 || { echo 0; return; }
+	sets=$(nft list chain inet passwall2 PSW2_NAT 2>/dev/null | grep -w return |
+		grep -o '@psw2_[A-Za-z0-9_]*' | grep -v -e psw2_vps -e psw2_wan | tr -d @ | sort -u)
+	for ip in $(nft list set inet fw4 "$1" 2>/dev/null | sed -n '/elements/,/}/p' |
+		grep -o -E '([0-9]{1,3}\.){3}[0-9]{1,3}'); do
+		for s in $sets; do
+			if nft get element inet passwall2 "$s" "{ $ip }" >/dev/null 2>&1; then
+				n=$((n + 1))
+				break
+			fi
+		done
+	done
+	echo $n
+}
+
+status() {
+	local g rules blocked act
+	echo "installed=$([ -f $NFT_FILE ] && echo 1 || echo 0)"
+	rules=$( { nft list chain inet fw4 ks_forward; nft list chain inet fw4 ks_output; } 2>/dev/null)
+	for g in $(groups); do
+		act=$(echo "$rules" | grep -c "comment \"ks:$g\"")
+		blocked=$(echo "$rules" | grep "comment \"ks:$g\"" |
+			awk '{ for (i = 1; i < NF; i++) if ($i == "packets") s += $(i + 1) } END { print s + 0 }')
+		echo "group=$g enabled=$(enabled $g && echo 1 || echo 0) active=$([ "$act" -gt 0 ] && echo 1 || echo 0)" \
+			"blocked=$blocked ips4=$(( $(count_set ks_${g}_d4) + $(count_set ks_${g}_s4) ))" \
+			"ips6=$(( $(count_set ks_${g}_d6) + $(count_set ks_${g}_s6) ))" \
+			"overlap=$(overlap ks_${g}_d4) rule=$(get $g rule) name=$(get $g name)"
+	done
+}
+
+install() {
+	ensure_config
+	cp /etc/config/firewall /tmp/killswitch.firewall.bak
+	cp /etc/config/dhcp /tmp/killswitch.dhcp.bak
+	# Earlier setups: hand-made rules of 2026-11-19 and the first Claude-only
+	# version (claudeks). The DNS redirect and DoT rules stay.
+	for s in claude_block4 claude_block6 claude_established claude4 claude6 claudeks; do
+		uci -q delete firewall.$s
+	done
+	uci set firewall.killswitch=include
+	uci set firewall.killswitch.type=nftables
+	uci set firewall.killswitch.path=$NFT_FILE
+	uci set firewall.killswitch.position=table-append
+	uci commit firewall
+	write_include
+	local dns_changed=0
+	sync_dns && dns_changed=1
+	if ! fw4 -q check; then
+		log "firewall check failed, previous firewall and dhcp config restored"
+		cp /tmp/killswitch.firewall.bak /etc/config/firewall
+		cp /tmp/killswitch.dhcp.bak /etc/config/dhcp
+		return 1
+	fi
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	# a firewall reload flushes rules but keeps chains and sets of earlier versions
+	for c in claude_forward_guard claude_output_guard; do nft delete chain inet fw4 $c 2>/dev/null; done
+	for s in claude4 claude6 claude_static4 claude_static6; do nft delete set inet fw4 $s 2>/dev/null; done
+	rm -f /etc/claude-established.nft /etc/claudeks.nft /etc/config/claudeks /usr/sbin/claude-killswitch
+	sed -i -e '\|^/usr/sbin/claude-killswitch$|d' -e '\|^/etc/claudeks.nft$|d' /etc/sysupgrade.conf
+	[ $dns_changed = 1 ] && reload_dns
+	refresh
+	if ! nft list chain inet fw4 ks_forward >/dev/null 2>&1; then
+		log "installed but the guard chains are not loaded; see: fw4 reload"
+		return 1
+	fi
+	log "installed: $(for g in $(groups); do printf '%s=%s ' $g $(enabled $g && echo on || echo off); done)"
+}
+
+case "$1" in
+	install) install ;;
+	on|off)
+		g=$2
+		if [ -z "$g" ] || [ "$(uci -q get $CFG.$g)" != "group" ]; then
+			echo "usage: $0 on|off <group>" >&2
+			exit 1
+		fi
+		uci set $CFG.$g.enabled=$([ "$1" = on ] && echo 1 || echo 0)
+		uci commit $CFG
+		write_include
+		if ! live_apply; then
+			log "$g $1: live update failed, reloading firewall"
+			/etc/init.d/firewall reload >/dev/null 2>&1
+		fi
+		[ "$1" = on ] && refresh
+		n=$(nft list chain inet fw4 ks_forward 2>/dev/null | grep -c "comment \"ks:$g\"")
+		log "kill switch $g $1 (rules: $n)"
+		if [ "$1" = on ]; then [ "$n" -gt 0 ]; else [ "$n" -eq 0 ]; fi
+		;;
+	apply)
+		ensure_config
+		write_include
+		live_apply || /etc/init.d/firewall reload >/dev/null 2>&1
+		sync_dns && reload_dns
+		refresh
+		;;
+	status) status ;;
+	refresh) refresh ;;
+	*)
+		echo "usage: $0 install|apply|on <group>|off <group>|status|refresh" >&2
+		exit 1
+		;;
+esac

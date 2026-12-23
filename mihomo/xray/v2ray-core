@@ -1,0 +1,118 @@
+#!/bin/bash
+# PolRah: update the xray core from the XTLS/Xray-core GitHub releases, like v2rayN's "Check Update".
+#   v2ray-core check [via]          list the releases (stable and pre-release) as JSON, also kept in $S/core.json
+#   v2ray-core install <tag> [via]  download Xray-linux-64.zip, check its SHA2-256 (.dgst), test the new binary with the
+#                                   current config, swap it in (the old one stays as xray.prev), restart xray; if xray does
+#                                   not come back healthy the old binary is restored and xray restarted again
+#   v2ray-core rollback             swap xray and xray.prev (same test and health check)
+#   v2ray-core first <tag>          install.sh on a server without xray: same download and checksum, nothing to test or restart
+# via: a tunnel id of ports.json (download through that tunnel's own socks port) or "direct" (default).
+# Run by v2ray-api (POST /core/check, job modes core_install / core_rollback); holds the v2ray-update lock while it
+# changes the binary, so no update rebuilds or restarts xray at the same time.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+E=${V2_ETC:-/etc/mihomo}
+X=$E/xray
+S=${V2_STATE:-/var/lib/mihomo}
+XRAY=${V2_XRAY:-/usr/local/bin/xray}
+SVC=nucpanel-v2ray.service
+REPO=https://github.com/XTLS/Xray-core
+ASSET=Xray-linux-64.zip
+export XRAY_LOCATION_ASSET=/usr/local/share/xray
+log() { echo "$(date '+%F %T') $*"; }
+die() { log "ERROR: $*"; exit 1; }
+ver() { "$1" version 2>/dev/null | sed -n '1s/^Xray \([^ ]*\).*/\1/p'; }
+
+via() {   # proxy for curl through the environment (keeps the socks password off the command line)
+	local t=${1:-direct} p u w
+	[ "$t" = direct ] && return 0
+	[[ $t =~ ^[A-Za-z0-9_]+$ ]] || die "bad tunnel id"
+	p=$(jq -r --arg t "$t" '.[$t] // empty' $E/ports.json)
+	u=$(jq -r --arg t "$t" '.[$t].user // empty' $E/listeners.json)
+	w=$(jq -r --arg t "$t" '.[$t].pass // empty' $E/listeners.json)
+	[ -n "$p" ] && [ -n "$u" ] || die "unknown tunnel $t"
+	export ALL_PROXY="socks5h://$u:$w@$(python3 "${V2_SHARE:-/usr/share/nucpanel-v2ray}/netcfg.py" show | jq -r .lan.ip):$p"
+}
+
+healthy() {   # the service stays up and its API answers
+	local i
+	for i in 1 2 3 4 5 6 7 8; do
+		sleep 1
+		systemctl is-active -q $SVC && "$XRAY" api lsi --server=127.0.0.1:10085 >/dev/null 2>&1 && { sleep 2; systemctl is-active -q $SVC; return; }
+	done
+	return 1
+}
+
+swap_in() {   # $1 = tested new binary; the running one becomes xray.prev; restore it if xray is not healthy
+	cp -a "$XRAY" "$XRAY.prev.new"
+	install -m 755 "$1" "$XRAY.new"
+	mv -f "$XRAY.prev.new" "$XRAY.prev"
+	mv -f "$XRAY.new" "$XRAY"
+	log "xray $(ver "$XRAY.prev") -> $(ver "$XRAY"), restarting xray"
+	systemctl restart $SVC
+	if healthy; then log "xray $(ver "$XRAY") is running"; return 0; fi
+	log "xray did not come back healthy: restoring $(ver "$XRAY.prev")"
+	journalctl -u $SVC -n 5 --no-pager -o cat 2>/dev/null | sed 's/^/  /' || true
+	cp -a "$XRAY.prev" "$XRAY.new" && mv -f "$XRAY.new" "$XRAY"
+	systemctl restart $SVC
+	healthy && log "old xray restored and running" || log "old xray restored but not healthy, see journalctl -u $SVC"
+	return 1
+}
+
+download() {   # $1 = tag, $2 = via, $3 = directory: xray of the release, its SHA2-256 (.dgst) checked
+	log "downloading $ASSET $1 via $2"
+	curl -fsSL -m 300 --connect-timeout 15 -o "$3/x.zip" "$REPO/releases/download/$1/$ASSET" || die "download failed"
+	curl -fsSL -m 30 --connect-timeout 15 -o "$3/x.dgst" "$REPO/releases/download/$1/$ASSET.dgst" || die "checksum file download failed"
+	want=$(sed -n 's/^SHA2-256= *\([0-9a-f]\{64\}\).*/\1/p' "$3/x.dgst" | head -1)
+	[ -n "$want" ] || die "no SHA2-256 in the checksum file"
+	[ "$(sha256sum "$3/x.zip" | cut -d' ' -f1)" = "$want" ] || die "SHA2-256 mismatch, file rejected"
+	log "SHA2-256 ok ($(du -h "$3/x.zip" | cut -f1))"
+	unzip -q -o "$3/x.zip" xray -d "$3" || die "xray not found in the zip"
+	chmod 755 "$3/xray"
+	nv=$(ver "$3/xray"); [ "v$nv" = "$1" ] || die "the new binary says version '$nv', not $1"
+}
+
+lock() { exec 9> ${V2_LOCK:-/run/v2ray-update.lock}; flock -w 150 9 || die "a v2ray update is still running"; }
+
+case "${1:-}" in
+check)
+	via "${2:-}"
+	j=$(curl -fsS -m 25 --connect-timeout 10 -A nucpanel-v2ray "https://api.github.com/repos/XTLS/Xray-core/releases?per_page=15") \
+		|| die "GitHub did not answer (via ${2:-direct})"
+	echo "$j" | jq -c --arg cur "$(ver "$XRAY")" --argjson t "$(date +%s)" --arg via "${2:-direct}" \
+		'{ok: true, current: $cur, checked: $t, via: $via, releases: [.[] | select(.draft | not)
+		  | select(any(.assets[]; .name == "Xray-linux-64.zip"))
+		  | {tag: .tag_name, pre: .prerelease, date: .published_at[0:10]}]}' > $S/core.json.new
+	mv -f $S/core.json.new $S/core.json
+	cat $S/core.json
+	;;
+install)
+	tag=${2:-}
+	[[ $tag =~ ^v[0-9]+(\.[0-9]+){1,3}$ ]] || die "bad tag: $tag"
+	via "${3:-}"
+	lock
+	d=$(mktemp -d $S/core.XXXXXX); trap 'rm -rf "$d"' EXIT
+	download "$tag" "${3:-direct}" "$d"
+	"$d/xray" run -test -c $X/config.json >"$d/test.log" 2>&1 || { sed 's/^/  /' "$d/test.log" | tail -5; die "xray $nv rejects the current config, nothing changed"; }
+	log "xray $nv accepts the current config"
+	[ "$(ver "$XRAY")" = "$nv" ] && { log "xray $nv is already installed"; exit 0; }
+	swap_in "$d/xray"
+	;;
+first)
+	[ -x "$XRAY" ] && die "xray is already installed"
+	d=$(mktemp -d $S/core.XXXXXX); trap 'rm -rf "$d"' EXIT
+	download "${2:-}" direct "$d"
+	install -m 755 "$d/xray" "$XRAY"
+	log "xray $nv installed"
+	;;
+rollback)
+	[ -x "$XRAY.prev" ] || die "no previous xray to go back to"
+	lock
+	d=$(mktemp -d $S/core.XXXXXX); trap 'rm -rf "$d"' EXIT
+	cp -a "$XRAY.prev" "$d/xray"
+	"$d/xray" run -test -c $X/config.json >"$d/test.log" 2>&1 || { sed 's/^/  /' "$d/test.log" | tail -5; die "xray $(ver "$d/xray") rejects the current config, nothing changed"; }
+	swap_in "$d/xray"
+	;;
+*)
+	sed -n '2,10p' "$0"; exit 2 ;;
+esac

@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+"""AmneziaWG (vpn:// and .conf) bridge for the PolRah tunnel server, using the installed /usr/local/bin/mihomo.
+
+Subcommands:
+  parse             Read vpn:// link or raw .conf from stdin -> JSON metadata + canonical vpn:// link
+  check             Validate a vpn:// link or raw .conf with `mihomo -t`
+  sync              Sync all _awg nodes in $S/nodes.json to /etc/mihomo/awg/config.yaml & nucpanel-awg.service
+  test [--speed]    Test one unsaved vpn:// link on every line (or its own), one after the other
+"""
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import parse_qs, quote, unquote
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import netcfg
+
+E = os.environ.get("V2_ETC", "/etc/mihomo")
+S = os.environ.get("V2_STATE", "/var/lib/mihomo")
+AWG_DIR = E + "/awg"
+AWG_CFG = AWG_DIR + "/config.yaml"
+AWG_PORTS = AWG_DIR + "/ports.json"
+MIHOMO = os.environ.get("V2_MIHOMO", "/usr/local/bin/mihomo")
+SVC = "nucpanel-awg.service"
+PORT_BASE = 17100
+TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+PING_URL = "http://www.gstatic.com/generate_204"
+SPEED_URL = "https://speed.cloudflare.com/__down?bytes=25000000"
+LINES = netcfg.load()["lines"]
+LINE_N = {l["id"]: l["n"] for l in LINES}
+LINE_ID = {l["n"]: l["id"] for l in LINES}
+LINE_DEV = {l["n"]: l["dev"] for l in LINES}
+LINES_ON = [l["n"] for l in LINES if l["enabled"]]
+
+
+def wanted(only_line):
+    """n of the lines a node runs on: its own line, or every line in use."""
+    return sorted(LINES_ON) if only_line is None else [n for n in LINES_ON if n == only_line]
+
+
+def b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def b64url_decode(s: str) -> bytes:
+    s = s.strip().replace("+", "-").replace("/", "_")
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def yaml_str(v) -> str:
+    s = str(v).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{s}"'
+
+
+def parse_input(raw: str, force_line: str = ""):
+    raw = raw.strip()
+    if not raw:
+        raise ValueError("empty input")
+
+    frag_name = ""
+    only_line = None
+
+    if raw.startswith("vpn://"):
+        rest = raw[6:]
+        if "#" in rest:
+            rest, frag = rest.split("#", 1)
+            frag_name = unquote(frag).strip()
+        if "?" in rest:
+            rest, qs = rest.split("?", 1)
+            q = parse_qs(qs)
+            only_line = LINE_N.get((q.get("line") or [""])[0].strip().lower())
+        try:
+            conf_text = b64url_decode(rest).decode("utf-8")
+        except Exception as e:
+            raise ValueError(f"bad vpn:// base64: {e}") from e
+        canonical_b64 = rest.rstrip("=")
+    elif "[Interface]" in raw and "[Peer]" in raw:
+        conf_text = raw
+        canonical_b64 = b64url_encode(conf_text.encode("utf-8"))
+    else:
+        raise ValueError("expected vpn:// link or AmneziaWG .conf")
+
+    if force_line is not None and force_line != "":
+        fl = force_line.strip().lower()
+        if fl in LINE_N:
+            only_line = LINE_N[fl]
+        elif fl in ("auto", "both"):
+            only_line = None
+
+    kv = {}
+    comment_name = ""
+    for line in conf_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            c = s.lstrip("#").strip()
+            if c and not comment_name:
+                comment_name = c
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            continue
+        if "=" in s:
+            k, v = s.split("=", 1)
+            kv[k.strip()] = v.strip()
+
+    for req in ("PrivateKey", "PublicKey", "Endpoint", "Address"):
+        if not kv.get(req):
+            raise ValueError(f"missing {req} in AmneziaWG config")
+
+    ep = kv["Endpoint"]
+    m = re.match(r"^\[([^\]]+)\]:(\d+)$", ep) or re.match(r"^([^:]+):(\d+)$", ep)
+    if not m:
+        raise ValueError(f"bad Endpoint: {ep}")
+    host, port = m.group(1).strip(), int(m.group(2))
+    if not 0 < port < 65536:
+        raise ValueError(f"bad port: {port}")
+
+    addrs = [a.strip() for a in kv["Address"].split(",") if a.strip()]
+    ip4, ip6 = "", ""
+    for a in addrs:
+        ip_only = a.split("/", 1)[0]
+        if ":" in ip_only and not ip6:
+            ip6 = ip_only
+        elif "." in ip_only and not ip4:
+            ip4 = ip_only
+    if not ip4 and not ip6:
+        raise ValueError("no IP address in Address")
+
+    name = frag_name or comment_name or f"AWG-{host}"
+    name = re.sub(r"[|#\x00-\x1f]", "_", name).strip()[:60] or f"AWG-{host}"
+
+    # Detect AmneziaWG version (1, 2, or 3)
+    v3_keys = (
+        "HeaderProtectionKey", "ContentPaddingAddition", "RekeyAfterTime",
+        "RekeyTimeout", "RejectAfterTime", "KeepaliveTimeout",
+        "MaxHandshakeAttempts", "RandomTrailers", "DisableCookies",
+    )
+    v2_keys = ("S3", "S4", "I1", "I2", "I3", "I4", "I5")
+    v1_keys = ("Jc", "Jmin", "Jmax", "S1", "S2", "H1", "H2", "H3", "H4")
+
+    if any(kv.get(k) for k in v3_keys):
+        ver = 3
+    elif any(kv.get(k) for k in v2_keys) or any("-" in kv.get(k, "") for k in ("H1", "H2", "H3", "H4")):
+        ver = 2
+    elif any(kv.get(k) for k in v1_keys):
+        ver = 1
+    else:
+        ver = 0
+
+    mtu = int(kv["MTU"]) if kv.get("MTU", "").isdigit() else 1280
+    dns_list = [d.strip() for d in kv.get("DNS", "1.1.1.1, 8.8.8.8").split(",") if d.strip()]
+    keepalive = 0
+    if kv.get("PersistentKeepalive"):
+        km = re.match(r"^(\d+)", kv["PersistentKeepalive"])
+        if km:
+            keepalive = int(km.group(1))
+
+    qpart = "" if only_line is None else "?line=" + LINE_ID[only_line]
+    canonical_link = f"vpn://{canonical_b64}{qpart}#{quote(name, safe='')}"
+
+    return {
+        "name": name,
+        "host": host,
+        "port": port,
+        "ip4": ip4,
+        "ip6": ip6,
+        "mtu": mtu,
+        "dns": dns_list or ["1.1.1.1", "8.8.8.8"],
+        "keepalive": keepalive,
+        "version": ver,
+        "only_line": only_line,
+        "link": canonical_link,
+        "kv": kv,
+    }
+
+
+def proxy_yaml(pname: str, info: dict, iface: str) -> str:
+    kv = info["kv"]
+    lines = [
+        f"  - name: {yaml_str(pname)}",
+        "    type: wireguard",
+        f"    server: {yaml_str(info['host'])}",
+        f"    port: {info['port']}",
+    ]
+    if info["ip4"]:
+        lines.append(f"    ip: {yaml_str(info['ip4'])}")
+    if info["ip6"]:
+        lines.append(f"    ipv6: {yaml_str(info['ip6'])}")
+    lines.append(f"    private-key: {yaml_str(kv['PrivateKey'])}")
+    lines.append(f"    public-key: {yaml_str(kv['PublicKey'])}")
+    if kv.get("PresharedKey") or kv.get("PreSharedKey"):
+        psk = kv.get("PresharedKey") or kv.get("PreSharedKey")
+        lines.append(f"    pre-shared-key: {yaml_str(psk)}")
+    lines.append("    udp: true")
+    if not info["ip6"]:
+        lines.append("    ip-version: ipv4")
+    lines.append(f"    mtu: {info['mtu']}")
+    if info["keepalive"] > 0:
+        lines.append(f"    persistent-keepalive: {info['keepalive']}")
+    lines.append("    remote-dns-resolve: true")
+    lines.append("    dns: [" + ", ".join(yaml_str(d) for d in info["dns"]) + "]")
+    lines.append(f"    interface-name: {yaml_str(iface)}")
+
+    ver = info["version"]
+    if ver > 0:
+        lines.append("    amnezia-wg-option:")
+        if ver >= 2:
+            lines.append(f"      version: {ver}")
+        for k in ("Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4"):
+            if kv.get(k, "").isdigit():
+                lines.append(f"      {k.lower()}: {int(kv[k])}")
+        for k in ("H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5"):
+            if kv.get(k):
+                lines.append(f"      {k.lower()}: {yaml_str(kv[k])}")
+        if ver >= 3:
+            for ck, yk in (
+                ("HeaderProtectionKey", "header-protection-key"),
+                ("ContentPaddingAddition", "content-padding-addition"),
+                ("RekeyAfterTime", "rekey-after-time"),
+                ("RekeyTimeout", "rekey-timeout"),
+                ("RejectAfterTime", "reject-after-time"),
+                ("KeepaliveTimeout", "keepalive-timeout"),
+                ("MaxHandshakeAttempts", "max-handshake-attempts"),
+            ):
+                if kv.get(ck):
+                    lines.append(f"      {yk}: {yaml_str(kv[ck])}")
+            for ck, yk in (("RandomTrailers", "random-trailers"), ("DisableCookies", "disable-cookies")):
+                if kv.get(ck, "").lower() in ("on", "true", "1"):
+                    lines.append(f"      {yk}: true")
+    return "\n".join(lines)
+
+
+def build_yaml(entries) -> str:
+    listeners = []
+    proxies = []
+    for idx, (info, iface, port) in enumerate(entries):
+        pname = f"awg_{idx}_{iface}"
+        listeners.append(
+            f"  - name: s_{idx}_{iface}\n"
+            f"    type: socks\n"
+            f"    port: {port}\n"
+            f"    listen: 127.0.0.1\n"
+            f"    udp: true\n"
+            f"    proxy: {yaml_str(pname)}"
+        )
+        proxies.append(proxy_yaml(pname, info, iface))
+    return (
+        "log-level: warning\n"
+        "profile:\n"
+        "  store-selected: false\n"
+        "listeners:\n" + "\n".join(listeners) + "\n"
+        "proxies:\n" + "\n".join(proxies) + "\n"
+    )
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def listening(port: int) -> bool:
+    s = socket.socket()
+    s.settimeout(0.3)
+    try:
+        s.connect(("127.0.0.1", port))
+        return True
+    except Exception:
+        return False
+    finally:
+        s.close()
+
+
+def mihomo_check(cfg_text: str) -> str:
+    d = tempfile.mkdtemp(prefix="awg-chk-")
+    try:
+        p = os.path.join(d, "config.yaml")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(cfg_text)
+        r = subprocess.run([MIHOMO, "-t", "-d", d, "-f", p], capture_output=True, text=True, timeout=15)
+        if r.returncode == 0:
+            return ""
+        lines = [l.strip() for l in (r.stdout + "\n" + r.stderr).splitlines() if l.strip()]
+        return lines[-1] if lines else "mihomo rejected config"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def cmd_parse(force_line: str = ""):
+    raw = sys.stdin.read()
+    info = parse_input(raw, force_line)
+    out = {k: info[k] for k in ("name", "host", "port", "mtu", "version", "only_line", "link")}
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def cmd_check(force_line: str = ""):
+    raw = sys.stdin.read()
+    info = parse_input(raw, force_line)
+    iface = LINE_DEV[LINES_ON[0] if info["only_line"] is None else info["only_line"]]
+    cfg = build_yaml([(info, iface, 17999)])
+    err = mihomo_check(cfg)
+    if err:
+        print(err, file=sys.stderr)
+        sys.exit(1)
+    out = {k: info[k] for k in ("name", "host", "port", "mtu", "version", "only_line", "link")}
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path, data):
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def cmd_sync():
+    nodes_path = S + "/nodes.json"
+    nodes = load_json(nodes_path, [])
+    os.makedirs(AWG_DIR, mode=0o700, exist_ok=True)
+    port_map = load_json(AWG_PORTS, {})
+
+    used_ports = {p for pair in port_map.values() for p in pair.values() if isinstance(p, int)}
+
+    def alloc_port():
+        p = PORT_BASE
+        while p in used_ports:
+            p += 1
+        used_ports.add(p)
+        return p
+
+    entries = []
+    awg_state = {}
+    live_tags = set()
+    changed_nodes = False
+
+    for o in nodes:
+        awg = o.get("_awg")
+        if not isinstance(awg, dict) or not awg.get("link"):
+            continue
+        tag = o["tag"]
+        try:
+            info = parse_input(awg["link"])
+        except Exception as e:
+            print(f"awg-bridge: skip {tag}: {e}", file=sys.stderr)
+            continue
+        live_tags.add(tag)
+        pm = port_map.setdefault(tag, {})
+        lines_want = wanted(info["only_line"])
+        p_out = {}
+        for lidx in lines_want:
+            lk = f"p{lidx}"
+            if not isinstance(pm.get(lk), int):
+                pm[lk] = alloc_port()
+            p_out[lk] = pm[lk]
+            entries.append((info, LINE_DEV[lidx], pm[lk]))
+        # Clean unused line ports (only_line changed, a line removed or off)
+        for lk in [k for k in pm if k not in p_out]:
+            used_ports.discard(pm.pop(lk))
+
+        meta = {
+            "host": info["host"],
+            "port": info["port"],
+            "version": info["version"],
+            "only_line": info["only_line"],
+            **{f"p{n}": p_out.get(f"p{n}") for n in sorted(LINE_ID)},
+        }
+        awg_state[tag] = meta
+        o["_awg"] = {**{k: v for k, v in awg.items() if not re.match(r"^p\d$", k)}, **meta}
+        changed_nodes = True
+
+    # Prune deleted nodes from port_map
+    port_map = {k: v for k, v in port_map.items() if k in live_tags}
+    save_json(AWG_PORTS, port_map)
+    save_json(S + "/awg.json", awg_state)
+    if changed_nodes:
+        save_json(nodes_path, nodes)
+
+    if not entries:
+        if os.path.exists(AWG_CFG):
+            os.remove(AWG_CFG)
+        if not os.environ.get("V2_TEST"):
+            subprocess.run(["systemctl", "stop", SVC], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+
+    cfg_text = build_yaml(entries)
+    err = mihomo_check(cfg_text)
+    if err:
+        print(f"awg-bridge: mihomo rejected config: {err}", file=sys.stderr)
+        sys.exit(1)
+
+    old_hash = ""
+    if os.path.exists(AWG_CFG):
+        with open(AWG_CFG, "rb") as f:
+            old_hash = hashlib.sha256(f.read()).hexdigest()
+    new_hash = hashlib.sha256(cfg_text.encode("utf-8")).hexdigest()
+
+    if old_hash != new_hash:
+        tmp = AWG_CFG + ".new"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(cfg_text)
+        os.replace(tmp, AWG_CFG)
+
+    if os.environ.get("V2_TEST"):
+        return
+
+    active = subprocess.run(["systemctl", "is-active", "-q", SVC]).returncode == 0
+    if old_hash != new_hash or not active:
+        subprocess.run(["systemctl", "restart", SVC], check=True)
+        want_ports = [pt for _, _, pt in entries]
+        for _ in range(30):
+            if all(listening(pt) for pt in want_ports):
+                break
+            time.sleep(0.2)
+
+
+def probe_socks(port: int, speed: bool = False) -> dict:
+    proxy = f"socks5h://127.0.0.1:{port}"
+
+    def curl(url, fmt, timeout):
+        p = subprocess.run(
+            ["curl", "-sS", "-m", str(timeout), "-x", proxy, "-o", "/dev/null" if fmt else "-",
+             *(["-w", fmt] if fmt else []), url],
+            capture_output=True, text=True, timeout=timeout + 2,
+        )
+        return p.stdout
+
+    ip = loc = ""
+    ms = None
+    try:
+        out = curl(TRACE_URL, "", 8)
+        for line in out.splitlines():
+            if line.startswith("ip="):
+                ip = line[3:].strip()
+            elif line.startswith("loc="):
+                loc = line[4:].strip()
+    except Exception:
+        pass
+    if ip:
+        try:
+            code, secs = curl(PING_URL, "%{http_code} %{time_total}", 6).split()
+            if code in ("200", "204"):
+                ms = round(float(secs) * 1000)
+        except Exception:
+            pass
+    r = {"ok": bool(ip), "ip": ip, "loc": loc, "ms": ms}
+    if ip and speed:
+        try:
+            size, secs = curl(SPEED_URL, "%{size_download} %{time_total}", 12).split()
+            r["mbps"] = round(float(size) * 8 / max(float(secs), 0.001) / 1e6, 1)
+            r["mb"] = round(float(size) / 1e6, 1)
+        except Exception:
+            r["mbps"] = None
+    return r
+
+
+def cmd_test(speed: bool = False, force_line: str = ""):
+    raw = sys.stdin.read()
+    info = parse_input(raw, force_line)
+    lines_want = wanted(info["only_line"])
+    res = {}
+
+    # Test sequentially per line so a single peer key does not roam between modems during test
+    for lidx in lines_want:
+        lname = LINE_ID[lidx]
+        pt = free_port()
+        cfg = build_yaml([(info, LINE_DEV[lidx], pt)])
+        d = tempfile.mkdtemp(prefix="awg-tst-")
+        try:
+            cfg_p = os.path.join(d, "config.yaml")
+            with open(cfg_p, "w", encoding="utf-8") as f:
+                f.write(cfg)
+            proc = subprocess.Popen([MIHOMO, "-d", d, "-f", cfg_p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                for _ in range(25):
+                    if listening(pt) or proc.poll() is not None:
+                        break
+                    time.sleep(0.2)
+                if proc.poll() is None:
+                    res[lname] = probe_socks(pt, speed)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(3)
+                except Exception:
+                    proc.kill()
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+    print(json.dumps(res))
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print("usage: awg-bridge parse|check|sync|test [--line <id>] [--speed]", file=sys.stderr)
+        sys.exit(2)
+    cmd = args[0]
+    speed = "--speed" in args
+    force_line = ""
+    if "--line" in args:
+        idx = args.index("--line")
+        if idx + 1 < len(args):
+            force_line = args[idx + 1]
+    try:
+        if cmd == "parse":
+            cmd_parse(force_line)
+        elif cmd == "check":
+            cmd_check(force_line)
+        elif cmd == "sync":
+            cmd_sync()
+        elif cmd == "test":
+            cmd_test(speed, force_line)
+        else:
+            print(f"unknown command: {cmd}", file=sys.stderr)
+            sys.exit(2)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

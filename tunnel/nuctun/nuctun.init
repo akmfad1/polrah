@@ -1,0 +1,43 @@
+#!/bin/sh /etc/rc.common
+# nuctun: own transparent tunnel (xray with the config from /etc/nuctun/nuctun.json) + client dnsmasq on 2104.
+# Both run under procd with respawn. The nft redirect (table inet nuctun) is separate: it is loaded after xray listens,
+# only when `uci nuctun.main.redirect` is `all` or a LAN IP, and it is deliberately NOT removed when xray dies or is
+# reloaded (connections fail closed until procd has respawned xray). `stop` removes it.
+USE_PROCD=1
+START=99
+STOP=10
+CTL=/etc/nuctun/nuctun-ctl.sh
+D=/tmp/nuctun
+
+start_service() {
+	mkdir -p $D
+	sh $CTL prepare || return 1
+	procd_open_instance xray
+	procd_set_param command /usr/bin/xray run -c $D/real.json
+	procd_set_param env XRAY_LOCATION_ASSET=/usr/share/v2ray/
+	procd_set_param respawn 3600 2 0
+	procd_set_param pidfile $D/xray.pid
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+	procd_open_instance dnsmasq
+	procd_set_param command /usr/sbin/dnsmasq -k -C $D/dnsmasq.conf
+	procd_set_param respawn 3600 1 0
+	procd_set_param pidfile $D/dnsmasq.pid
+	procd_set_param stderr 1
+	procd_close_instance
+	# history of finished LAN connections for the panel (paths?hist=1); `nuctun-hist.sh start` starts it by hand
+	procd_open_instance hist
+	procd_set_param command /bin/sh /etc/nuctun/nuctun-hist.sh run
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+	local r="$(uci -q get nuctun.main.redirect)"
+	[ -n "$r" ] && { sh $CTL up_when_ready "$r" >/dev/null 2>&1 </dev/null & }
+}
+
+stop_service() { sh $CTL down; }
+
+# regenerate and respawn xray only; the redirect stays
+reload_service() { sh $CTL reload; }
+
+restart() { if [ -f $D/xray.pid ] && kill -0 "$(cat $D/xray.pid)" 2>/dev/null; then reload_service; else start; fi; }
