@@ -14,8 +14,9 @@ PolRah does not provide servers or subscriptions. You bring your own links. The 
 - Subscriptions and single nodes: vless, vmess, trojan, shadowsocks, hysteria2, wireguard, AmneziaWG and socks5
 - One to four modems with priorities, automatic failover and separate traffic counts
 - Tunnels per country, named tunnels, chains of two nodes, backup tunnels
+- The exit country of each node from three sources; a country tunnel takes the undisputed nodes first (the exit IPs of the nodes are sent to ip-api.com and ip2location.io for this)
 - Tests of nodes, speed, the path to servers of your choice (ping, MTU, connections) and the real exit of each tunnel
-- With the router: routing rules for sites and devices, kill switch, separate DNS, live connections and usage per device
+- With the router: routing rules for sites and devices, kill switch, separate DNS with spare servers, live connections and usage per device
 - Finds the domains of a program or web site and makes a routing rule of them (with the router)
 - Backup and restore of the settings, and a check for a newer version
 

@@ -12,13 +12,13 @@ Web panel: GET /app/ (static, no login needed to load it), POST /login {user:"ad
 /update, /update/check: a newer version in the public repository, /sitefind: domains a web site uses);
 see the section below.
 Password: POST /passwd {old,new} from a logged-in panel, or `v2ray-api --setpass [password]`. Logins of the listeners are never returned."""
-import base64, contextlib, hashlib, hmac, json, os, re, secrets, socket, sqlite3, struct, subprocess, sys, threading, time, urllib.error, urllib.request
+import base64, contextlib, hashlib, hmac, json, os, random, re, secrets, socket, sqlite3, struct, subprocess, sys, threading, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, urljoin
 
 # V2_* environment variables only for a side-by-side test copy (other dirs and ports); the service sets none
-VERSION = "1.1"   # of PolRah: raise it with every public release, /update/check looks for a higher one in the public repository
+VERSION = "1.2"   # of PolRah: raise it with every public release, /update/check looks for a higher one in the public repository
 E = os.environ.get("V2_ETC", "/etc/mihomo")
 X, S = E + "/xray", os.environ.get("V2_STATE", "/var/lib/mihomo")
 SHARE = os.environ.get("V2_SHARE", "/usr/share/nucpanel-v2ray")
@@ -466,7 +466,7 @@ def manual_edit(action, b):
 def nodes():
     """Every node of the merged list with its country, live state, last TCP ping and exit IP per line."""
     allnodes = load(S + "/nodes.json", [])
-    known = load(S + "/countries.json", {})
+    known, geo = load(S + "/countries.json", {}), load(GEO, {})
     cfg = load(X + "/config.json", {})
     outs = {o.get("tag", "") for o in cfg.get("outbounds", [])}   # only nodes of tunnels in service have outbounds
     try:
@@ -505,6 +505,7 @@ def nodes():
                     "net": net, "sec": sec, "only_line": LINES.get(str(awg.get("only_line"))) if awg else None,
                     "host": host, "port": port,   # wireguard: peer endpoint
                     "country": known.get(tag, {}).get("loc", ""), "country_time": known.get(tag, {}).get("time", ""),
+                    "alt": geo_other(known.get(tag, {}), geo),   # other countries by other services: unsure
                     "exit": exits.get(tag, {}), "applied": any("e%s|%s" % (i, tag) in outs for i in LINES),
                     # None: not watched on that modem (no outbound there)
                     "alive": {l: bool(obs.get("e%s|%s" % (i, tag), {}).get("alive")) if "e%s|%s" % (i, tag) in outs else None for i, l in LINES.items()},
@@ -1068,6 +1069,62 @@ def via_curl(b, *args):
                           capture_output=True, text=True, errors="replace", timeout=40)
 
 
+# Second opinion on the exit country: geolocation databases disagree about some addresses, so ip-api.com and
+# ip2location.io are asked once per exit IP (through a tunnel that works; kept in geo.json). Cloudflare's loc= stays the
+# country of the node; the others only make it "unsure". A service that does not answer changes nothing and is asked again.
+GEO = S + "/geo.json"                         # {exit ip: {"ipapi": "DE", "ip2l": "DE"}}, "" = the service does not know it
+
+
+def geo_other(k, geo):
+    """Countries the other services give for an entry of countries.json when they differ from its own."""
+    return sorted(set(geo.get(k.get("ip"), {}).values()) - {"", k["loc"]}) if k.get("loc") else []
+
+
+def geo_ask():
+    """Ask about the exit IPs of the current nodes that have no answer yet; True when none is missing."""
+    known, geo = load(S + "/countries.json", {}), load(GEO, {})
+    ips = sorted({known[o["tag"]]["ip"] for o in load(S + "/nodes.json", []) if known.get(o["tag"], {}).get("ip")})
+    lack = {src: [ip for ip in ips if src not in geo.get(ip, {})] for src in ("ipapi", "ip2l")}
+    if not any(lack.values()):
+        return True
+    live = [t for t, st in list(CTRL["state"].items()) if st.get("group")]
+    if not live:
+        return False
+    via = {"via": random.choice(live)}
+
+    def put(ip, src, cc):
+        geo.setdefault(ip, {})[src] = cc if re.match(r"^[A-Z]{2}$", cc or "") else ""
+
+    def ask(*args):
+        try:
+            return json.loads(via_curl(via, "-m", "12", *args).stdout)
+        except (ValueError, subprocess.TimeoutExpired):
+            return None
+    if lack["ipapi"]:
+        r = ask("http://ip-api.com/batch?fields=query,countryCode", "-d", json.dumps(lack["ipapi"][:100]))
+        for a in r if isinstance(r, list) else []:
+            if a.get("query") in lack["ipapi"]:
+                put(a["query"], "ipapi", a.get("countryCode"))
+    for ip in lack["ip2l"][:50]:
+        r = ask("https://api.ip2location.io/?ip=" + quote(ip))
+        if not isinstance(r, dict) or r.get("ip") != ip:
+            break                             # no answer or over the limit: the next round goes on
+        put(ip, "ip2l", r.get("country_code"))
+    save_json(GEO, geo)
+    return all(src in geo.get(ip, {}) for src in lack for ip in ips)
+
+
+def geo_loop():
+    time.sleep(30)                            # the watcher finds the live tunnels first
+    while True:
+        try:
+            done = geo_ask()
+        except Exception as e:
+            done = False
+            print("geo: %s" % e, file=sys.stderr)
+        time.sleep(60 if done else 600)
+
+
 UPDATE_SRC = "https://raw.githubusercontent.com/akmfad1/polrah/main/mihomo/xray/v2ray-api"
 ver_key = lambda v: [int(x) for x in v.split(".")] if v else []
 
@@ -1221,7 +1278,7 @@ def job_status():
 # (written by v2ray-update --build). The watcher picks the outbound of every tunnel by its policy and pins it with
 # "xray api bo" (live, no restart; an override ignores health, so it is re-checked every WATCH_S seconds):
 #   manual node on the preferred line > same node on the other line > own members (preferred line, then other)
-#   > backup tunnels in order. A pick that is still alive in the best alive group is kept (no needless switches).
+#   > own members of an unsure country (only a tunnel with a country ticked) > backup tunnels in order. A pick that is still alive in the best alive group is kept (no needless switches).
 #   Nothing alive: the override is removed and the balancer's own leastLoad / fallbackTag block decides.
 # GET  /tunnels                      settings, members, current pick and why, of every tunnel
 #   line "both": its manual node on every modem at once, unpinned (a random modem per connection, one exit address) while
@@ -1237,7 +1294,7 @@ def job_status():
 WATCH_S = 10
 TUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
 CTRL = {"state": {}, "events": [], "wake": threading.Event(), "lock": threading.Lock(), "repick": set()}
-GROUP_NAMES = {"manual": "دستی", "own": "خودکار", "both": "هر دو مودم", "one": "فقط یک مودم"}
+GROUP_NAMES = {"manual": "دستی", "own": "خودکار", "unsure": "خودکار با کشور نامطمئن", "both": "هر دو مودم", "one": "فقط یک مودم"}
 
 
 def group_fa(g):
@@ -1331,21 +1388,30 @@ def bo(tid, tag):
         return False
 
 
-def tunnel_groups(tid, g, manual):
-    """Ordered [(group name, [outbound tags])] of one tunnel."""
+def unsure_nodes(tid, g, c, known, geo):
+    """Members a tunnel has by a ticked country although another service puts their exit in a country that is not ticked.
+    A tunnel without a ticked country needs no certain exit, a node picked by hand is the user's word: none of those."""
+    m = c.get("members") or {}
+    ccs = m.get("countries", [tid])           # no settings: the country tunnel of that code
+    return {t for t in g.get("own", []) if t not in m.get("nodes", []) and set(geo_other(known.get(t, {}), geo)) - set(ccs)} if ccs else set()
+
+
+def tunnel_groups(tid, g, manual, unsure=()):
+    """Ordered [(group name, [outbound tags])] of one tunnel; members in unsure come after the others on every modem."""
     lines = g.get("lines") or [int(g.get("pri", 0))]   # preferred first, then the others in their order
     sfx = lambda i: "" if i == 0 else "_other" + (str(i) if i > 1 else "")
+    auto = [("own", [t for t in g.get("own", []) if t not in unsure]), ("unsure", [t for t in g.get("own", []) if t in unsure])]
     if g.get("both"):
         own = [("both", ["e%d|%s" % (l, manual) for l in lines])]
     elif g.get("chain"):
         own = [("manual", ["c-%s|%s" % (tid, manual)])] if manual in g.get("own", []) else []
-        own.append(("own", ["c-%s|%s" % (tid, t) for t in g.get("own", [])]))
+        own += [(n, ["c-%s|%s" % (tid, t) for t in ts]) for n, ts in auto]
     else:
         own = [("manual" + sfx(i), ["e%d|%s" % (l, manual)]) for i, l in enumerate(lines)] if manual in g.get("own", []) else []
-        own += [("own" + sfx(i), ["e%d|%s" % (l, t) for t in g.get("own", [])]) for i, l in enumerate(lines)]
+        own += [(n + sfx(i), ["e%d|%s" % (l, t) for t in ts]) for n, ts in auto for i, l in enumerate(lines)]
     for b in g.get("backups", []):
         own += [("backup:%s%s" % (b["id"], sfx(i)), ["e%d|%s" % (l, t) for t in b["members"]]) for i, l in enumerate(lines)]
-    return own
+    return [(n, tags) for n, tags in own if tags]
 
 
 def watch_once():
@@ -1353,7 +1419,7 @@ def watch_once():
     obs = observatory()
     if groups is None or obs is None:
         return
-    cfg = tunnels_cfg()
+    cfg, known, geo = tunnels_cfg(), load(S + "/countries.json", {}), load(GEO, {})
     for tid, g in groups.items():
         manual = (cfg.get(tid) or {}).get("manual")
         if (cfg.get(tid) or {}).get("off"):   # out of service: drop the pin once, then leave it alone
@@ -1372,7 +1438,7 @@ def watch_once():
         CTRL["repick"].discard(tid)
         alive = lambda t: bool(obs.get(t, {}).get("alive"))
         want, gname = None, None
-        tgroups = tunnel_groups(tid, g, manual)
+        tgroups = tunnel_groups(tid, g, manual, unsure_nodes(tid, g, cfg.get(tid) or {}, known, geo))
         for name, tags in tgroups:
             live = [t for t in tags if alive(t)]
             if live:
@@ -1444,7 +1510,7 @@ def nic_rates():
 
 def tunnels():
     ports, cfg, groups = load(E + "/ports.json", {}), tunnels_cfg(), load(X + "/groups.json", {})
-    known = load(S + "/countries.json", {})
+    known, geo = load(S + "/countries.json", {}), load(GEO, {})
     exits = {(e["tag"], e["line"]): e.get("ip", "") for e in load(S + "/exits.json", [])}
     obs = observatory() or {}
     conns = tunnel_conns()
@@ -1460,7 +1526,7 @@ def tunnels():
             base = tag.split("|", 1)[1]
             active = {"tag": base, "line": line, "delay_ms": obs.get(tag, {}).get("delay"),
                       "exit_ip": exits.get((base, int(tag[1])), "") if line != "chain" else "",
-                      "country": known.get(base, {}).get("loc", "")}
+                      "country": known.get(base, {}).get("loc", ""), "alt": geo_other(known.get(base, {}), geo)}
         alive = dict.fromkeys(LINES.values(), 0)
         for t in g.get("own", []):
             for l in LINES:
@@ -2637,4 +2703,5 @@ if __name__ == "__main__":
     threading.Thread(target=watcher, daemon=True).start()
     threading.Thread(target=devauto_loop, daemon=True).start()
     threading.Thread(target=ipasn_loop, daemon=True).start()
+    threading.Thread(target=geo_loop, daemon=True).start()
     ThreadingHTTPServer(BIND, H).serve_forever()

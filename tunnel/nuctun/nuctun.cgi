@@ -106,6 +106,40 @@ function restart_xray() {   // procd respawns xray with the new config; the redi
 	let r = sh(`sh ${CTL} reload`);
 	return xray_pid() != 0 ? '' : trim(r);
 }
+// which list and exit each target gets: throw-away xray with one blackhole per list (nothing leaves the router)
+function route_decide(cfg, targets, path) {   // target = name or name:port (80); path = source file (SRC)
+	let R = TMP + '/route.json', P = TMP + '/route.pid';
+	let e = sh(`ucode ${GEN} route ${path ?? SRC} > ${R}`);
+	if (e != '') fail('generator: ' + trim(e), '500 Internal Server Error');
+	sh(`[ -f ${P} ] && kill $(cat ${P}); rm -f ${TMP}/acc-route.log`);
+	sh(`nohup xray run -c ${R} > ${TMP}/route.out 2>&1 & echo $! > ${P}`);
+	for (let i = 0; i < 30 && !shok('nc -z 127.0.0.1 1174'); i++) sleep(100);
+	let cmds = join(' & ', map(targets, (t) => `curl -s -m 3 -o /dev/null --socks5-hostname 127.0.0.1:1174 ${q1('http://' + t + '/')}`));
+	sh(`( ${cmds} & wait )`);   // all at once: 20 targets stay far below the 60 s CGI limit
+	sleep(200);
+	let log = readfile(TMP + '/acc-route.log') ?? '';
+	sh(`kill $(cat ${P}); rm -f ${P}`);
+	let bal = balancers(cfg), res = [];
+	for (let t in targets) {
+		let r = { target: t, list: 'default', dest: 'tunnel' };
+		let m = match(log, regexp('accepted tcp:' + replace(t, '.', '\\.') + (index(t, ':') < 0 ? ':80' : '') + ' \\[[^ ]+ -> L-([a-z0-9_]+)\\]'));
+		if (!m) { r.error = 'no decision (target unreachable for the test?)'; push(res, r); continue; }
+		r.list = m[1];
+		let l = filter(cfg.lists, (x) => x.name == m[1])[0];
+		r.dest = l ? l.dest : 'tunnel';
+		let tl = match(r.dest, /^tunnel:(.+)$/);
+		r.exit = r.dest == 'tunnel' ? 'tunnel ' + uc(live('tunnel') || cfg.tunnel) : tl ? 'tunnel ' + uc(live(m[1]) || tl[1]) : r.dest;
+		push(res, r);
+	}
+	return res;
+}
+// The panel and the agent measure the default tunnel with these two (probe_many, tunnel_url): a rule that catches one of them would
+// show the latency and the exit of another path. Returns '' or the error text.
+function check_probes(cfg) {
+	for (let r in route_decide(cfg, ['cp.cloudflare.com:80', 'www.cloudflare.com:443'], SRC + '.new'))
+		if (r.dest != 'tunnel') return `قانون ${r.list} آدرس ${split(r.target, ':')[0]} را هم می‌گیرد. پنل تأخیر و کشور تونل پیش‌فرض را با این آدرس می‌سنجد؛ آن را از قانون بیرون بگذارید.`;
+	return '';
+}
 // what xray is built from: everything but the rules switched off
 function applied(cfg) { return sprintf('%J', { ...cfg, lists: filter(cfg.lists, (l) => !l.off) }); }
 // save a changed source: validate, back up, write, restart xray when running and the change concerns it
@@ -113,6 +147,7 @@ function commit(cfg, what) {
 	let same = applied(cfg) == applied(load());
 	writefile(SRC + '.new', sprintf('%.2J\n', cfg));   // same directory as SRC: rename() cannot cross filesystems
 	let e = check_src(SRC + '.new');
+	if (e == '' && sprintf('%J', cfg.lists) != sprintf('%J', load().lists)) e = check_probes(cfg);
 	if (e != '') { unlink(SRC + '.new'); fail(e); }
 	sh(`cp ${SRC} ${SRC}.bak`);
 	if (!rename(SRC + '.new', SRC)) fail('could not write ' + SRC, '500 Internal Server Error');
@@ -617,33 +652,6 @@ function targets_q(re, what) {   // q = up to 20 names, comma or space separated
 	for (let t in targets) if (!match(t, re)) fail('bad target: ' + t);
 	return targets;
 }
-// which list and exit each target gets: throw-away xray with one blackhole per list (nothing leaves the router)
-function route_decide(cfg, targets) {
-	let R = TMP + '/route.json', P = TMP + '/route.pid';
-	let e = sh(`ucode ${GEN} route ${SRC} > ${R}`);
-	if (e != '') fail('generator: ' + trim(e), '500 Internal Server Error');
-	sh(`[ -f ${P} ] && kill $(cat ${P}); rm -f ${TMP}/acc-route.log`);
-	sh(`nohup xray run -c ${R} > ${TMP}/route.out 2>&1 & echo $! > ${P}`);
-	for (let i = 0; i < 30 && !shok('nc -z 127.0.0.1 1174'); i++) sleep(100);
-	let cmds = join(' & ', map(targets, (t) => `curl -s -m 3 -o /dev/null --socks5-hostname 127.0.0.1:1174 ${q1('http://' + t + '/')}`));
-	sh(`( ${cmds} & wait )`);   // all at once: 20 targets stay far below the 60 s CGI limit
-	sleep(200);
-	let log = readfile(TMP + '/acc-route.log') ?? '';
-	sh(`kill $(cat ${P}); rm -f ${P}`);
-	let bal = balancers(cfg), res = [];
-	for (let t in targets) {
-		let r = { target: t, list: 'default', dest: 'tunnel' };
-		let m = match(log, regexp('accepted tcp:' + replace(t, '.', '\\.') + ':80 \\[[^ ]+ -> L-([a-z0-9_]+)\\]'));
-		if (!m) { r.error = 'no decision (target unreachable for the test?)'; push(res, r); continue; }
-		r.list = m[1];
-		let l = filter(cfg.lists, (x) => x.name == m[1])[0];
-		r.dest = l ? l.dest : 'tunnel';
-		let tl = match(r.dest, /^tunnel:(.+)$/);
-		r.exit = r.dest == 'tunnel' ? 'tunnel ' + uc(live('tunnel') || cfg.tunnel) : tl ? 'tunnel ' + uc(live(m[1]) || tl[1]) : r.dest;
-		push(res, r);
-	}
-	return res;
-}
 A.route_test = () => {
 	let cfg = load();
 	reply('200 OK', { ok: true, results: route_decide(cfg, targets_q(/^[A-Za-z0-9._:-]{1,100}$/, 'domains or IPs')) });
@@ -665,15 +673,20 @@ A.dns_test = () => {
 	reply('200 OK', { ok: true, dns: cfg.dns, results: res });
 };
 // POST JSON {tunnel, direct}: dns.tunnel = server for tunnelled names (asked through the tunnel, port 53 unless given),
-// dns.direct = ip:port for direct names (also the upstream of the client DNS). Generator + xray -test, then xray restarts.
+// dns.direct = ip:port for direct names (also the upstream of the client DNS). Up to 3 of each, comma separated: the first one is
+// used, the next ones when it does not answer. Generator + xray -test, then xray restarts.
 const DNS_T = /^((tcp|udp):\/\/)?[0-9]{1,3}(\.[0-9]{1,3}){3}(:[0-9]{1,5})?$|^https:\/\/[0-9]{1,3}(\.[0-9]{1,3}){3}\/dns-query$/;
 const DNS_D = /^[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]{1,5}$/;
 A.dns_save = () => {
 	need_post();
 	let cfg = load(), b = body();
-	let t = trim('' + (b?.tunnel ?? '')), d = trim('' + (b?.direct ?? ''));
-	if (!match(t, DNS_T)) fail('tunnel: 1.1.1.1, tcp://1.1.1.1:53 or https://1.1.1.1/dns-query');
-	if (!match(d, DNS_D)) fail('direct: ip:port, e.g. 78.157.42.100:53');
+	let servers = (v, re, help) => {
+		let a = filter(split('' + (v ?? ''), /[ ,]+/), (x) => x != '');
+		if (!length(a) || length(a) > 3 || length(filter(a, (x) => !match(x, re)))) fail(help);
+		return join(',', a);
+	};
+	let t = servers(b?.tunnel, DNS_T, 'tunnel: up to 3 of 1.1.1.1, tcp://1.1.1.1:53 or https://1.1.1.1/dns-query');
+	let d = servers(b?.direct, DNS_D, 'direct: up to 3 of ip:port, e.g. 78.157.42.100:53');
 	if (cfg.dns.tunnel == t && cfg.dns.direct == d) reply('200 OK', { ok: true, unchanged: true, restarted: false, dns: cfg.dns });
 	cfg.dns = { tunnel: t, direct: d };
 	reply('200 OK', { ok: true, dns: cfg.dns, restarted: commit(cfg, 'DNS: tunnel ' + t + ', direct ' + d) });

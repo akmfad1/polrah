@@ -111,8 +111,18 @@ if (dry) {
 	push(outbounds, { tag: 'block', protocol: 'blackhole' });
 }
 
+// dns.tunnel and dns.direct hold up to 3 servers, comma separated: the next one is asked when the one before is silent for 2 s or
+// fails. Names in a rule use only the servers of that rule (disableFallbackIfMatch), all others only the default ones (skipFallback).
+const dnsAddrs = (s) => split(s, ',');
+function addDns(addrs, extra) {
+	for (let i, a in addrs)
+		push(dnsServers, { ...a, ...extra, ...(i < length(addrs) - 1 ? { timeoutMs: 2000 } : extra.domains ? { finalQuery: true } : {}) });
+}
+const direct = map(dnsAddrs(cfg.dns.direct), (s) => { let a = split(s, ':'); return { address: a[0], port: int(a[1]) }; });
+const viaTunnel = map(dnsAddrs(cfg.dns.tunnel), (s) => ({ address: s, port: 53 }));
+
 // rules and dns servers, in list order (first match wins)
-push(dnsServers, { address: cfg.dns.tunnel, port: 53, queryStrategy: 'UseIPv4', tag: 'dns-default' });
+addDns(viaTunnel, { queryStrategy: 'UseIPv4', tag: 'dns-default' });
 let dnsRules = [{ inboundTag: ['dns-default'], ...(dry ? { outboundTag: 'dns-direct' } : target('tunnel')) }];
 let listRules = [];
 for (let l in cfg.lists) {
@@ -129,9 +139,7 @@ for (let l in cfg.lists) {
 		let tag = 'dns-' + l.name;
 		// asked from here (out of the active modem), not through a tunnel; line:both also takes foreign names, which the ISP would answer falsely
 		let here = l.dest == 'direct' || (isline(l.dest) && l.dest != 'line:both');
-		let srv = here ? split(cfg.dns.direct, ':') : [cfg.dns.tunnel, '53'];
-		push(dnsServers, { address: srv[0], port: int(srv[1]),
-			domains: doms, finalQuery: true, queryStrategy: l.dest == 'direct' ? 'UseIP' : 'UseIPv4', tag });
+		addDns(here ? direct : viaTunnel, { domains: doms, skipFallback: true, queryStrategy: l.dest == 'direct' ? 'UseIP' : 'UseIPv4', tag });
 		push(dnsRules, { inboundTag: [tag], ...(dry ? { outboundTag: 'dns-direct' } : !isline(l.dest) ? t : here ? { outboundTag: 'direct' } : target('tunnel')) });
 	}
 }
@@ -154,7 +162,7 @@ for (let l in cfg.lists) {
 push(dnsOut, { qType: '1,28', action: 'hijack' }, { rCode: 0, qType: 65, action: 'return' }, { action: 'direct' });
 if (!dry) {
 	push(outbounds, { tag: 'dns-out', protocol: 'dns', settings: { rewriteNetwork: 'udp',
-		rewriteAddress: split(cfg.dns.direct, ':')[0], rewritePort: int(split(cfg.dns.direct, ':')[1]), rules: dnsOut } });
+		rewriteAddress: direct[0].address, rewritePort: direct[0].port, rules: dnsOut } });
 	splice(rules, 1 + length(groupRules) + length(dnsRules), 0, { inboundTag: ['dns-in'], outboundTag: 'dns-out' });
 }
 
@@ -195,7 +203,7 @@ out({
 	log: route ? dryLog('route') : dry ? dryLog('ours') : { loglevel: 'info', error: LOGDIR + '/xray-info.log', access: LOGDIR + '/access.log' },
 	api: { tag: 'api', services: ['RoutingService', 'StatsService', 'LoggerService'] },
 	...(dry ? {} : { stats: {}, policy: { system: { statsOutboundUplink: true, statsOutboundDownlink: true, statsInboundUplink: true, statsInboundDownlink: true } } }),
-	dns: { disableFallback: true, queryStrategy: 'UseIP', disableFallbackIfMatch: true, disableCache: false,
+	dns: { queryStrategy: 'UseIP', disableFallbackIfMatch: true, disableCache: false,
 		hosts: { 'dns.google.com': '8.8.8.8', 'cloudflare-dns.com': '1.1.1.1' }, tag: 'dns-global', servers: dnsServers },
 	inbounds: [
 		{ tag: 'socks-in', protocol: 'socks', listen: '127.0.0.1', port, settings: { udp: true, auth: 'noauth' }, sniffing: sniff() },

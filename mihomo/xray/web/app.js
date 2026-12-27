@@ -203,6 +203,7 @@ $('#lshow').addEventListener('click', () => {
 });
 
 // ---------- state labels ----------
+const ccAll = (x) => [x.country, ...(x.alt || [])].map(cn).join(' / ');   // alt: other services give another country
 function groupChip(t) {
   const g = t.group;
   if (!g) return chip('بسته: هیچ گره زنده‌ای نیست', 'bad');
@@ -210,6 +211,7 @@ function groupChip(t) {
   if (g === 'both') return chip('تجمیع مودم‌ها', 'acc');
   if (g === 'one') return chip('فقط یک مودم زنده', 'warn');
   if (g.startsWith('manual')) return chip('دستی' + other, other ? 'warn' : 'acc');
+  if (g.startsWith('unsure')) return chip('خودکار · کشور نامطمئن' + other, 'warn');
   if (g.startsWith('own')) return chip('خودکار' + other, other ? 'warn' : 'ok');
   if (g.startsWith('backup:')) return chip('پشتیبان: ' + tunName(tunById(g.slice(7).replace(/_other\d*$/, ''))) + other, 'warn');
   return chip(g);
@@ -257,7 +259,7 @@ function activeIssues() {   // ranked active problems across API, router, modems
       add({ id: 'tun_md:' + t.id, rank: 2, cls: 'warn', cc, title: 'گره دستی تونل «' + tunName(t) + '» قطع است',
         sub: 'گره ' + nodeName(t.manual) + ' پاسخ نمی‌دهد و تونل موقتاً روی جایگزین است', act: 'انتخاب گره', on: () => pickNode(t) });
     } else if (!['own', 'manual', 'both'].includes(t.group)) {
-      const fb = t.group.startsWith('backup:') ? 'روی پشتیبان ' + tunName(tunById(t.group.slice(7).replace(/_other\d*$/, ''))) : 'روی مودم دیگر';
+      const fb = t.group.startsWith('backup:') ? 'روی پشتیبان ' + tunName(tunById(t.group.slice(7).replace(/_other\d*$/, ''))) : t.group.startsWith('unsure') ? 'روی گره با کشور نامطمئن' : 'روی مودم دیگر';
       add({ id: 'tun_fb:' + t.id, rank: def ? 1 : 2, cls: 'warn', cc, title: 'تونل «' + tunName(t) + '» ' + fb + ' است',
         sub: t.active ? 'گره فعال: ' + nodeName(t.active.tag) + (t.active.delay_ms ? ' · ' + lri(t.active.delay_ms + ' ms') : '') : 'در حال استفاده از مسیر جایگزین',
         act: 'تونل‌ها', on: () => switchTab('tunnels') });
@@ -469,7 +471,7 @@ function netMap() {
     const cc = Object.keys(r.v2 || {}).find((k) => r.v2[k] === t.id), tag = cc ? 'o-' + cc : null;
     const u = routerUse(t.id) || {}, used = u.def || (u.lists || []).length, inactive = !tag || (!used && !val(tag));
     if (inactive) { unused.push(tunName(t)); if (!showAll) continue; }
-    const a = t.active, cls = (!t.group ? 'bad' : t.group.startsWith('backup:') || /_other\d*$/.test(t.group) ? 'warn' : 'ok') + (u.def ? ' cur' : '');
+    const a = t.active, cls = (!t.group ? 'bad' : /^(backup:|unsure)/.test(t.group) || /_other\d*$/.test(t.group) ? 'warn' : 'ok') + (u.def ? ' cur' : '');
     const tg = tag || 'idle:' + t.id;
     const tn = node('t:' + t.id, 1, tunName(t) + (a ? ' · ' + (LN[a.line] || a.line) : ''), cls + (a ? '' : ' alert'), [tg],
       ['روی ' + HOST + '', inactive ? 'اکنون بی‌استفاده (نمایش برای تنظیم محل)' : '', u.def ? 'تونل پیش‌فرض روتر' : '', (u.lists || []).length ? 'قانون: ' + u.lists.join('، ') : '', a ? 'گره: ' + nodeName(a.tag || '') + (a.delay_ms ? ' · ' + lri(a.delay_ms + ' ms') : '') : 'هیچ گره زنده‌ای نیست'].filter(Boolean).join('\n'));
@@ -1098,7 +1100,7 @@ function tunnelCard(t) {
     t.manual_dead ? chip('گره دستی (' + nodeName(t.manual) + ') الان در دسترس نیست', 'bad') : null,
     open ? h('div', { class: 'kv more' },
       'مسیر', h('span', {}, a ? (LN[a.line] || a.line) + ' · ' + nodeSrc(a.tag) : '—'),
-      'خروج', h('span', {}, a && a.country ? cn(a.country) + ' ' : '', a && a.exit_ip ? num(a.exit_ip, 'mut') : ''),
+      'خروج', h('span', {}, a && a.country ? ccAll(a) + ' ' : '', a && a.exit_ip ? num(a.exit_ip, 'mut') : ''),
       'گره زنده', h('span', {}, LINES.map((l) => [LN[l] + ' ', num(t.alive[l] || 0, t.alive[l] ? 'ok' : 'bad'), '   '])),
       'مودم', h('span', { class: 'mut' }, lineSetting(t)),
       'اتصال باز', h('span', { class: 'conns' }, num(t.conns || 0, t.conns ? '' : 'mut'),
@@ -1620,6 +1622,7 @@ function drawNodeTable() {
   ...rows.map((n) => h('tr', { class: S.sel.has(n.tag) ? 'sel' : '' },
     h('td', {}, h('input', { type: 'checkbox', checked: S.sel.has(n.tag), 'aria-label': 'انتخاب گره ' + n.name, onchange: (e) => { e.target.checked ? S.sel.add(n.tag) : S.sel.delete(n.tag); drawNodeTable(); } })),
     h('td', { class: 'name' }, h('div', {}, h('div', {}, flagSvg(n.country), h('span', { class: 'cc', title: n.country ? cn(n.country) : 'کشور خروج هنوز بررسی نشده' }, n.country || '?'), ' ', n.name),
+      (n.alt || []).length ? h('div', { class: 'tuns' }, h('span', { class: 'chip warn', title: 'Cloudflare: ' + cn(n.country) + '. ' + 'ip-api یا ip2location: ' + n.alt.map(cn).join('، ') + '. تونل کشوری اول گره‌های مطمئن را برمی‌دارد.' }, 'کشور نامطمئن: ' + ccAll(n))) : '',
       h('div', { class: 'mut small' }, n.source + ' · ' + n.proto + (n.net ? '/' + n.net : '') + (n.sec && n.sec !== 'none' ? '/' + n.sec : '')),
       usedBy(n.tag).length ? h('div', { class: 'tuns' }, usedBy(n.tag).map((x) => chip(tunName(x) + (x.manual === n.tag ? ' ★' : ''), x.active && x.active.tag === n.tag ? 'ok' : ''))) : '')),   // tunnels it is a member of (★ manual pick, green = in use now)
     ...LINES.map((l) => h('td', {}, h('div', {}, h('div', {}, aliveChip(n, l)), testCell(n, l)))),   // live delay, then the last test
@@ -2101,10 +2104,10 @@ function dnsCard() {   // dns.tunnel / dns.direct of nuctun.json, and which serv
     if (j) { S.rlists.dns = j.dns; render(); }
   };
   dnsCardEl = h('div', { class: 'sec card', 'data-key': key }, h('h2', {}, 'DNS'),
-    h('div', { class: 'mut' }, 'نام‌های قانون‌های «مستقیم» از DNS مستقیم (داخلی) پاسخ می‌گیرند؛ بقیه از DNS تونل که از راه همان تونل پرسیده می‌شود.'),
+    h('div', { class: 'mut' }, 'نام‌های قانون‌های «مستقیم» از DNS مستقیم (داخلی) پاسخ می‌گیرند؛ بقیه از DNS تونل که از راه همان تونل پرسیده می‌شود. برای هر کدام تا ۳ سرور بنویسید: اولی به کار می‌رود و اگر تا ۲ ثانیه جواب ندهد، بعدی پرسیده می‌شود.'),
     h('div', { class: 'grid2' },
-      h('label', { class: 'field' }, h('span', {}, 'DNS تونل (1.1.1.1 ، tcp://1.1.1.1:53 یا https://1.1.1.1/dns-query)'), tun),
-      h('label', { class: 'field' }, h('span', {}, 'DNS مستقیم (ip:port، مثلاً 78.157.42.100:53)'), dir)),
+      h('label', { class: 'field' }, h('span', {}, 'DNS تونل (1.1.1.1 ، tcp://1.1.1.1:53 یا https://1.1.1.1/dns-query)؛ پشتیبان‌ها با ویرگول'), tun),
+      h('label', { class: 'field' }, h('span', {}, 'DNS مستقیم (ip:port، مثلاً 78.157.42.100:53)؛ پشتیبان‌ها با ویرگول'), dir)),
     h('div', { class: 'row' }, btn('ذخیره DNS', save, 'sm')),
     h('h2', { class: 'mt3' }, 'آزمون DNS: این دامنه از کدام DNS و چه IPی می‌گیرد'),
     h('div', { class: 'row' }, q, btn('بررسی', test, 'pri sm')), res);
