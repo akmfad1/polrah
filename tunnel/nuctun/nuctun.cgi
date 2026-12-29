@@ -14,7 +14,7 @@ import { rand } from 'math';
 
 const ETC = '/etc/nuctun', TMP = '/tmp/nuctun';
 const SRC = ETC + '/nuctun.json', CTL = ETC + '/nuctun-ctl.sh', GEN = ETC + '/nuctun-gen.uc', V2T = ETC + '/v2tunnels.json';
-const API = '--server=127.0.0.1:10185';
+const API = '--server=127.0.0.1:10185', PANEL_CA = '/etc/nucpanel/panel-ca.crt';
 const uci = cursor();
 
 // ---------- helpers ----------
@@ -55,9 +55,10 @@ for (let kv in split(getenv('QUERY_STRING') ?? '', '&')) {
 	let m = match(kv, /^([^=]+)=(.*)$/);
 	if (m) query[m[1]] = replace(replace(m[2], '+', ' '), /%([0-9a-fA-F]{2})/g, (x, h) => chr(hex(h)));
 }
-const tok = uci.get('nucpanel', 'main', 'token');
+const main = uci.get_all('nucpanel', 'main') ?? {};   // token_old, https_only: see np.auth in nucpanel.lua
 const auth = match(getenv('HTTP_AUTHORIZATION') ?? '', /^Bearer +([^ ]+)$/);
-if (!tok || !auth || auth[1] != tok) fail('bad token', '403 Forbidden');
+if (main.https_only == '1' && getenv('HTTPS') != 'on') fail('HTTPS only', '403 Forbidden');
+if (!auth || !(auth[1] in [main.token, main.token_old])) fail('bad token', '403 Forbidden');
 const post = getenv('REQUEST_METHOD') == 'POST';
 function need_post() { if (!post) fail('POST required', '405 Method Not Allowed'); }
 function body() {
@@ -77,6 +78,7 @@ function dest_ok(cfg, d) {
 	return m != null && (m[1] == 'tunnel' ? cfg.countries[m[2]] != null : cfg.lines[m[2]] != null);
 }
 const NAME = /^[a-z0-9_]{1,24}$/;
+const MAC = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/;
 const ENTRY = /^[^[:space:]"'\\<>]{1,200}$/;
 
 // balancer tag -> initial country or line:<name> (persisted), the same rules as nuctun-gen.uc
@@ -107,9 +109,9 @@ function restart_xray() {   // procd respawns xray with the new config; the redi
 	return xray_pid() != 0 ? '' : trim(r);
 }
 // which list and exit each target gets: throw-away xray with one blackhole per list (nothing leaves the router)
-function route_decide(cfg, targets, path) {   // target = name or name:port (80); path = source file (SRC)
+function route_decide(cfg, targets, path, dev) {   // target = name or name:port (80); path = source file (SRC); dev = as this LAN device (MAC)
 	let R = TMP + '/route.json', P = TMP + '/route.pid';
-	let e = sh(`ucode ${GEN} route ${path ?? SRC} > ${R}`);
+	let e = sh(`NUCTUN_DEV=${dev ?? ''} ucode ${GEN} route ${path ?? SRC} > ${R}`);
 	if (e != '') fail('generator: ' + trim(e), '500 Internal Server Error');
 	sh(`[ -f ${P} ] && kill $(cat ${P}); rm -f ${TMP}/acc-route.log`);
 	sh(`nohup xray run -c ${R} > ${TMP}/route.out 2>&1 & echo $! > ${P}`);
@@ -168,7 +170,8 @@ function speeds() {
 	try { for (let s in json(out).stat) { let m = match(s.name, /^(outbound>>>|inbound>>>)(.+)>>>traffic>>>(up|down)link$/); if (!m || (m[1] == 'inbound>>>' && m[2] != 'both-in' && m[2] != 'one-in')) continue; m = [0, m[2], m[3]]; if (m) cur[m[1] + '.' + m[2]] = int(s.value); } } catch (e) { return {}; }
 	// "bypass": traffic that never reaches xray (direct4, e.g. Iran), nft counters of nuctun-ctl.sh (count_nft)
 	try { for (let o in json(sh('nft -j list counters table inet nuctun 2>/dev/null')).nftables) { let m = match(o.counter?.name ?? '', /^bypass_(up|down)$/); if (m) cur['bypass.' + m[1]] = int(o.counter.bytes); } } catch (e) {}
-	delete cur['l-both.up']; delete cur['l-both.down'];   // loops back into the l-<line> outbounds, which count it
+	// l-both loops back into the l-<line> outbounds, which count it; the dns ones are helpers of dns-out (nuctun-gen.uc)
+	for (let t in ['l-both', 'dns-fwd', 'dns-out-direct']) { delete cur[t + '.up']; delete cur[t + '.down']; }
 	let prev = jread(TMP + '/stats.json', {}), t = now();
 	let rate = prev.rate ?? {};
 	if (prev.t && t - prev.t >= 2) {
@@ -239,7 +242,8 @@ function probe(ccs) {
 function v2(method, path, timeout) {
 	let a = uci.get('nucpanel', 'v2ray', 'address'), p = uci.get('nucpanel', 'v2ray', 'port') ?? '8780', t = uci.get('nucpanel', 'v2ray', 'token');
 	if (!a || !t) return null;
-	let out = sh(`curl -s -m ${timeout ?? 8} --connect-timeout 2 -X ${method} -H ${q1('Authorization: Bearer ' + t)} http://${a}:${p}/${path}`);
+	let ca = stat(PANEL_CA) ? '--cacert ' + PANEL_CA : '';
+	let out = sh(`curl -s -m ${timeout ?? 8} --connect-timeout 2 ${ca} -X ${method} -H ${q1('Authorization: Bearer ' + t)} http${ca ? 's' : ''}://${a}:${p}/${path}`);
 	try { return json(out); } catch (e) { return null; }
 }
 
@@ -264,8 +268,6 @@ A.status = () => {
 	let res = { ok: true, t: now(), running: pid != 0, pid, tunnel: cfg.tunnel, modems: ns.modems ?? [], failover: ns.failover ?? {}, lists: [] };
 	let bal = balancers(cfg);
 	if (pid) {
-		if ((stat(TMP + '/access.log')?.size ?? 0) > 8000000) sh(`mv ${TMP}/access.log ${TMP}/access.log.1; xray api restartlogger ${API}`);
-		if ((stat(TMP + '/dns.log')?.size ?? 0) > 4000000) sh(`: > ${TMP}/dns.log`);
 		res.speed = speeds();
 		for (let tag, cc in bal) { let l = live(tag); if (l) bal[tag] = l; }
 		res.tunnel = bal.tunnel;
@@ -289,7 +291,8 @@ A.status = () => {
 	reply('200 OK', res);
 };
 
-A.lists = () => { let c = load(); reply('200 OK', { ok: true, tunnel: c.tunnel, countries: keys(c.countries), names: v2names(c), lines: keys(c.lines), lists: c.lists, dns: c.dns }); };
+// devices: this version knows rules for single LAN devices
+A.lists = () => { let c = load(); reply('200 OK', { ok: true, tunnel: c.tunnel, countries: keys(c.countries), names: v2names(c), lines: keys(c.lines), lists: c.lists, dns: c.dns, devices: true }); };
 
 // POST JSON {tunnels: [{id, name, address, port, user, pass}]}: the full list of the tunnel server tunnels. A country entry that is the
 // same socks endpoint as a tunnel (old uci passwall2 node) becomes {"v2": id}; a tunnel without an entry gets one (key =
@@ -367,7 +370,7 @@ A.set_list_dest = () => {
 	if (!dest_ok(cfg, dest)) fail('bad destination');
 	let was = match(l.dest, /^(tunnel|line):(.+)$/), now_ = match(dest, /^(tunnel|line):(.+)$/);
 	// names of a line:both list are asked through the tunnel, those of one modem directly: that change needs a new config
-	let dns = (dest == 'line:both') != (l.dest == 'line:both') && length(filter(l.entries, (e) => match(e, /^(domain|full|geosite|keyword|regexp):/)));
+	let dns = !l.devices && (dest == 'line:both') != (l.dest == 'line:both') && length(filter(l.entries, (e) => match(e, /^(domain|full|geosite|keyword|regexp):/)));
 	if (was && now_ && was[1] == now_[1] && !dns && !l.off && xray_pid()) {   // another country, or another modem: live switch, nothing restarts
 		let line = now_[1] == 'line', out = dest == 'line:main' ? 'direct' : (line ? 'l-' : 'o-') + now_[2];
 		let r = sh(`xray api bo ${API} -b ${name} ${out}`);
@@ -392,10 +395,16 @@ function clean_list(b, cfg) {
 	if (b.network != null && b.network != '') { if (!match(b.network, /^(tcp|udp|tcp,udp)$/)) fail('bad network'); l.network = b.network; }
 	if (b.port != null && b.port != '') { if (!match('' + b.port, /^[0-9,-]{1,40}$/)) fail('bad port'); l.port = '' + b.port; }
 	if (b.off) l.off = true;   // switched off: kept, not generated
-	if (!length(e) && !l.network && !l.port && !l.off) fail('a rule without entries, network and port would match all traffic');
+	if (b.devices != null) {   // MACs: the rule counts only for these LAN devices; [] = for all
+		if (type(b.devices) != 'array' || length(b.devices) > 50) fail('devices must be an array of MACs (max 50)');
+		let m = uniq(map(b.devices, (x) => lc('' + x)));
+		for (let x in m) if (!match(x, MAC)) fail('bad MAC: ' + substr(x, 0, 30));
+		if (length(m)) l.devices = m;
+	}
+	if (!length(e) && !l.network && !l.port && !l.off && !l.devices) fail('a rule without entries, network, port and devices would match all traffic');
 	return l;
 }
-A.list_save = () => {   // POST JSON {name,dest,entries[],network?,port?,off?,index?}: create or replace; xray restarts (DNS section changes)
+A.list_save = () => {   // POST JSON {name,dest,entries[],network?,port?,devices?,off?,index?}: create or replace; xray restarts (DNS section changes)
 	need_post();
 	let cfg = load(), b = body(), l = clean_list(b, cfg);
 	let i = -1;
@@ -488,9 +497,10 @@ A.probe_all = () => {   // exit IP and latency of each country, straight through
 };
 
 const OUT = (o) => o == 'direct' ? 'direct' : o == 'block' ? 'block' : index(o, 'o-') == 0 ? 'tunnel ' + uc(substr(o, 2)) : index(o, 'l-') == 0 ? 'line ' + substr(o, 2) : o;
+const LOG = (f) => `cat ${TMP}/${f}.1 ${TMP}/${f} 2>/dev/null`;   // a log over its last rotation (nuctun-hist.sh)
 function dns_names(lines) {   // IP -> name from the nuctun dnsmasq log
 	let names = {};
-	for (let ln in split(sh(`tail -n ${lines} ${TMP}/dns.log`), '\n')) {
+	for (let ln in split(sh(`${LOG('dns.log')} | tail -n ${lines}`), '\n')) {
 		let d = match(ln, /(reply|cached) ([^ ]+) is ([0-9.]+)$/);
 		if (d) names[d[3]] = d[2];
 	}
@@ -503,7 +513,8 @@ function arp() {   // ip -> mac of the LAN devices (the panel keys device names 
 	return r;
 }
 // live connections of the LAN devices from conntrack (every flow, also the ones that never reach xray), joined with
-// the xray access log by device socket for the exit: redirected TCP answers from the router port 2101, tproxy UDP
+// the xray access log by device socket for the exit: redirected TCP answers from the router port 2101 (2110-2199: devices with
+// a rule of their own), tproxy UDP
 // is not NATed; anything else is masqueraded straight out (direct4 = Iran, key 'bypass') from the modem of that IP
 function conns() {
 	let ifs = {}, lanp = null;
@@ -523,11 +534,11 @@ function conns() {
 	}
 	writefile(TMP + '/conns.k', join('\n', keys(socks)) + '\n');
 	writefile(TMP + '/conns.i', join('\n', keys(ips)) + '\n');
-	for (let ln in split(sh(`tail -n 30000 ${TMP}/access.log | awk 'NR==FNR{k[$1];next} {a=$4; sub(/^(tcp|udp):/,"",a)} a in k' ${TMP}/conns.k -`), '\n')) {
+	for (let ln in split(sh(`${LOG('access.log')} | tail -n 30000 | awk 'NR==FNR{k[$1];next} {a=$4; sub(/^(tcp|udp):/,"",a)} a in k' ${TMP}/conns.k -`), '\n')) {
 		let m = match(ln, / from ([^ ]+) accepted (tcp|udp):([^ ]+) \[[^ ]+ (->|>>) ([^ ]+)\]/);
 		if (m) ex[m[2] + ' ' + replace(replace(m[1], 'tcp:', ''), 'udp:', '')] = { dest: m[3], out: OUT(m[5]) };
 	}
-	for (let ln in split(sh(`{ tail -n 20000 ${TMP}/dns.log; tail -n 5000 ${TMP}/sni.log 2>/dev/null; } | awk 'NR==FNR{k[$1];next} $NF in k' ${TMP}/conns.i -`), '\n')) {
+	for (let ln in split(sh(`{ ${LOG('dns.log')} | tail -n 20000; tail -n 5000 ${TMP}/sni.log 2>/dev/null; } | awk 'NR==FNR{k[$1];next} $NF in k' ${TMP}/conns.i -`), '\n')) {
 		let d = match(ln, /(reply|cached) ([^ ]+) is ([0-9.]+)$/);
 		if (d) names[d[3]] = d[2];   // sni.log comes last: the name the device asked for wins
 	}
@@ -536,7 +547,7 @@ function conns() {
 		let px = m && ifs[m[5]] && (m[7] == '2107' || m[7] == '2108');   // the direct socks ports of the router
 		if (!m || !lanp || index(m[4], lanp) != 0 || ifs[m[4]] || (!px && (ifs[m[5]] || match(m[5], PRIV))) || m[7] == '53') continue;
 		let r = { p: m[1], src: m[4], dst: m[5], port: int(m[7]), up: int(m[8]), down: int(m[13]), st: m[3] ? trim(m[3]) : (m[9] ? 'UNREPLIED' : ''), ttl: int(m[2]) };
-		if (px || (ifs[m[10]] && m[12] == '2101') || m[11] == m[4]) {   // through xray
+		if (px || (ifs[m[10]] && match(m[12], /^21(01|[1-9][0-9])$/)) || m[11] == m[4]) {   // through xray
 			let x = ex[m[1] + ' ' + m[4] + ':' + m[6]];
 			r.out = x ? x.out : 'xray';
 			let host = x ? replace(x.dest, /:[0-9]+$/, '') : '';
@@ -604,13 +615,13 @@ function find() {
 	let t = now(), from = t - int(secs), H = {}, day = (x) => trim(sh(`date -d @${x} +%m%d%H%M%S`));
 	let at = (h) => (H[h] ??= { host: h, q: 0, n: 0, bytes: 0, old: false, outs: [] });
 	// dnsmasq writes no year: a stamp after now is from last year
-	for (let ln in split(sh(`awk -v src=${src} -v a=${day(from - 600)} -v b=${day(from)} -v e=${day(t + 60)} '
+	for (let ln in split(sh(`${LOG('dns.log')} | awk -v src=${src} -v a=${day(from - 600)} -v b=${day(from)} -v e=${day(t + 60)} '
 		function k(x) { return x > e + 0 ? x - 1300000000 : x + 0 }
 		BEGIN { a = k(a + 0); b = k(b + 0) }
 		$5 ~ /^query\\[(A|AAAA|HTTPS)\\]$/ && $8 == src { split($3, c, ":")
 			x = k((index("JanFebMarAprMayJunJulAugSepOctNovDec", $1) + 2) / 3 * 100000000 + $2 * 1000000 + c[1] * 10000 + c[2] * 100 + c[3])
 			if (x >= b) n[$6]++; else if (x >= a) o[$6] = 1 }
-		END { for (h in n) print h, n[h], (h in o) + 0 }' ${TMP}/dns.log`), '\n')) {
+		END { for (h in n) print h, n[h], (h in o) + 0 }'`), '\n')) {
 		let f = split(ln, ' ');
 		if (length(f) == 3) { let h = at(lc(f[0])); h.q += int(f[1]); h.old = h.old || f[2] == '1'; }
 	}
@@ -630,11 +641,11 @@ A.paths = () => {   // real connections from the xray access log: recent lines a
 	let n = max(10, min(2000, int(query.n ?? 200)));
 	let src = query.src, qq = lc(query.q ?? '');
 	if (src && !match(src, /^[0-9.]{7,15}$/)) fail('bad src');
-	let txt = sh(`tail -n 6000 ${TMP}/access.log`);
+	let txt = sh(`${LOG('access.log')} | tail -n 6000`);
 	let rows = [], by = {}, top = {}, names = dns_names(6000);
 	for (let ln in split(txt, '\n')) {
 		let m = match(ln, /^[0-9\/]+ ([0-9:]+)\.[0-9]+ from ([^ ]+) accepted (tcp|udp):([^ ]+) \[([^ ]+) (->|>>) ([^ ]+)\]/);
-		if (!m || index(m[2], 'DNS') == 0 || m[5] == 'api-in' || m[5] == 'dns-in') continue;
+		if (!m || index(m[2], 'DNS') == 0 || m[5] == 'api-in' || index(m[5], 'dns-') == 0) continue;
 		let from = replace(replace(m[2], 'tcp:', ''), 'udp:', ''), ip = split(from, ':')[0];
 		if (src && ip != src) continue;
 		if (qq != '' && index(lc(m[4] + ' ' + (names[split(m[4], ':')[0]] ?? '')), qq) < 0) continue;
@@ -653,8 +664,9 @@ function targets_q(re, what) {   // q = up to 20 names, comma or space separated
 	return targets;
 }
 A.route_test = () => {
-	let cfg = load();
-	reply('200 OK', { ok: true, results: route_decide(cfg, targets_q(/^[A-Za-z0-9._:-]{1,100}$/, 'domains or IPs')) });
+	let cfg = load(), dev = query.dev;   // dev = MAC: with the rules of this device
+	if (dev && !match(dev, MAC)) fail('dev = MAC address');
+	reply('200 OK', { ok: true, results: route_decide(cfg, targets_q(/^[A-Za-z0-9._:-]{1,100}$/, 'domains or IPs'), null, dev) });
 };
 // which DNS server answers a domain (by its list, the same order as the routing rules) and the addresses LAN devices get
 // from nuctun's client dnsmasq (port 2104, upstream = xray dns-in)

@@ -1,0 +1,28 @@
+#!/bin/sh
+# Prints the code that connects a panel or the Windows app to this router: <token>.<sha256 of the API's certificate>. A SECRET.
+# What HTTPS needs is made first when it is missing: the certificate (its own issuer, valid for 20 years; clients know it by the
+# sha256, so it must stay) and a port of its own in uhttpd, 8781. The web page of OpenWrt keeps its settings.
+D=/etc/nucpanel
+umask 077
+if [ ! -s $D/api.crt ] || [ ! -s $D/api.key ]; then
+	px5g selfsigned -der -days 7300 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -keyout $D/api.key -out $D/api.crt \
+		-subj /CN=polrah-router -addext extendedKeyUsage=serverAuth -addext subjectAltName=DNS:polrah-router >/dev/null 2>&1 ||
+		{ rm -f $D/api.key $D/api.crt; echo "ERROR: certificate not made" >&2; exit 1; }
+fi
+if [ -z "$(uci -q get uhttpd.nucpanel)" ]; then
+	uci batch >/dev/null <<-EOF
+		set uhttpd.nucpanel=uhttpd
+		add_list uhttpd.nucpanel.listen_https='0.0.0.0:8781'
+		set uhttpd.nucpanel.home='/www'
+		set uhttpd.nucpanel.cgi_prefix='/cgi-bin'
+		set uhttpd.nucpanel.cert='$D/api.crt'
+		set uhttpd.nucpanel.key='$D/api.key'
+		set uhttpd.nucpanel.script_timeout='60'
+		set uhttpd.nucpanel.network_timeout='30'
+		set uhttpd.nucpanel.max_requests='50'
+		set uhttpd.nucpanel.rfc1918_filter='1'
+		commit uhttpd
+	EOF
+	/etc/init.d/uhttpd reload >/dev/null 2>&1
+fi
+echo "$(uci get nucpanel.main.token).$(sha256sum < $D/api.crt | cut -c1-64)"

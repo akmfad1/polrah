@@ -11,7 +11,8 @@
 #   v2ray-update --quick Manual   no subscription is fetched: only the hand-added nodes (a manual node added, changed, renamed)
 #   v2ray-update --build   rebuild the config from the last results only (no fetch, no probe)
 #   v2ray-update --lines    the lines changed (net.json): new AmneziaWG ports per line, then --build
-#   v2ray-update --prefer <line>   choose the preferred line (the others are fallbacks, in their order), then rebuild
+#   v2ray-update --prefer <line>|router   choose the preferred line (the others are fallbacks, in their order), then rebuild;
+#                           router = the active modem of the router, v2ray-api keeps the current one in $S/follow
 #   Lines (modems), LAN and DNS: $E/net.json, see netcfg.py.
 #   Subscriptions are fetched over the path in $E/subs.via: <line> (default: the first) | <tunnel id> (chosen in the panel).
 #   Tunnels: $E/tunnels.json (written by v2ray-api), see build(). V2_WAIT=<s> waits for a running update instead of skipping.
@@ -28,8 +29,9 @@ LAN_IP=$(jq -r .lan.ip <<< "$NET")
 LINES_ON=$(jq -c '[.lines[] | select(.enabled) | {id, n, dev}]' <<< "$NET")   # in the order of priority
 NS=$(jq -r '[.[].n] | sort | join(" ")' <<< "$LINES_ON")
 line_dev() { jq -r --arg id "$1" '.[] | select(.id == $id) | .dev' <<< "$LINES_ON"; }
-primary() {   # n of the preferred line: chosen with --prefer, stored in $E/prefer; the first line when that one is gone or off
-	jq --arg id "$(cat $E/prefer 2>/dev/null || true)" '[(.[] | select(.id == $id)), .[0]][0].n' <<< "$LINES_ON"
+primary() {   # n of the preferred line: chosen with --prefer, stored in $E/prefer; the line the router uses when none is; else the first one
+	jq --arg id "$(cat $E/prefer 2>/dev/null || true)" --arg fo "$(cat $S/follow 2>/dev/null || true)" \
+		'[(.[] | select(.id == $id)), (.[] | select(.id == $fo)), .[0]][0].n' <<< "$LINES_ON"
 }
 PRIMARY=${PRIMARY:-$(primary)}
 OTHER_COST=${OTHER_COST:-1000} # leastLoad cost of the other line; leastLoad ranks by cost x RTT deviation, so a large
@@ -285,8 +287,9 @@ build() {
 	PRIMARY=$(primary)
 	secrets
 	# xray routes its own DNS queries too: the dns-module rule keeps them off the block outbound.
-	# Observatory: 60 s, sampling 2, so a dead line is noticed in about two minutes (sampling 5 kept dead nodes "alive" for
-	# minutes). http, not https: about 3 KB instead of 14 KB per check; the node still carries it encrypted.
+	# Health of the nodes: v2ray-api asks them itself through the inbound "probe" (socks on 127.0.0.1, the user name is the outbound
+	# to go through), often where it matters and hardly at all on a modem that is set aside. The observatory (every 30 minutes)
+	# only serves the balancers' own choice while v2ray-api has set no pin. http, not https: about 3 KB instead of 14 KB per check.
 	# leastLoad without maxRTT: maxRTT is checked on cost x RTT and would drop the other line entirely.
 	# Members: current nodes with a known country, on ALL lines (the observatory decides what is alive).
 	# Every country ever seen keeps its port; a country without nodes is routed to block (kill switch).
@@ -339,7 +342,7 @@ build() {
 			services: ["HandlerService", "RoutingService", "StatsService", "ObservatoryService"]},
 		metrics: {tag: "metrics", listen: "127.0.0.1:11111"},
 		stats: {},
-		policy: {system: {statsOutboundUplink: true, statsOutboundDownlink: true}},
+		policy: {system: {statsInboundUplink: true, statsOutboundUplink: true, statsOutboundDownlink: true}},   # inbound: v2ray-api sees requests without an answer
 		inbounds: [$countries[] as $c | {tag: "in-\($c)", listen: $lan, port: $ports[0][$c], protocol: "socks",
 			settings: {auth: "password", accounts: [$acc[0][$c]], udp: true, ip: $lan}}],
 		dns: {tag: "dns-module", servers: $net.dns, queryStrategy: "UseIPv4"},
@@ -355,7 +358,7 @@ build() {
 				  end]),
 		# "c-" always (not only with chains): a tunnel chain on or off must not change this part (live() cannot apply it)
 		burstObservatory: {subjectSelector: ([$ns[] | "e\(.)|"] + ["c-"]),
-			pingConfig: {destination: "http://www.gstatic.com/generate_204", interval: "60s", sampling: 2, timeout: "5s"}},
+			pingConfig: {destination: "http://www.gstatic.com/generate_204", interval: "30m", sampling: 1, timeout: "5s"}},
 		routing: {
 			domainStrategy: "AsIs",
 			balancers: [$T[] | select(.sel | length > 0) | {tag: .id,
@@ -374,7 +377,12 @@ build() {
 		_groups: ([$T[] | {key: .id, value: {pri, lines: (if .strict_line and (.both | not) then [.pri] else [.pri] + .others end), strict: .strict_line, both, chain: (.chain != null),
 			own: members(.), backups: [.backup[] as $b | $T[] | select(.id == $b) | {id: $b, members: members(.)}]}}]
 			| from_entries)
-	}' > $X/all.json
+	}
+	| [.outbounds[].tag | select(test("^(e[0-9]|c-[^|]+)\\|"))] as $out
+	| if ($out | length) == 0 then . else
+		.inbounds += [{tag: "probe", listen: "127.0.0.1", port: 10086, protocol: "socks", settings: {auth: "password", accounts: [$out[] | {user: ., pass: "probe"}]}}]
+		| .routing.rules = [$out[] | {inboundTag: ["probe"], user: [.], outboundTag: .}] + [{inboundTag: ["probe"], outboundTag: "block"}] + .routing.rules
+	end' > $X/all.json
 	jq '._groups' $X/all.json > $X/groups.next && jq 'del(._groups)' $X/all.json > $X/next.json; rm -f $X/all.json
 	if ! $XRAY run -test -c $X/next.json > $S/test.log 2>&1; then
 		log "new config rejected by xray -test (see $S/test.log); keeping the running one"; rm -f $X/next.json $X/groups.next; exit 1
@@ -403,7 +411,7 @@ case "${1:-}" in
 	--lines) if [ -x $T/awg-bridge ]; then python3 $T/awg-bridge sync || log "awg-bridge sync failed"; fi; build ;;
 	--quick) ONLY=${2:-}; fetch; probe new; build ;;
 	--prefer)
-		[ -n "$(line_dev "${2:-}")" ] || { echo "usage: $0 --prefer $(jq -r '[.[].id] | join("|")' <<< "$LINES_ON")" >&2; exit 2; }
+		[ "${2:-}" = router ] || [ -n "$(line_dev "${2:-}")" ] || { echo "usage: $0 --prefer $(jq -r '[.[].id] | join("|")' <<< "$LINES_ON")|router" >&2; exit 2; }
 		echo "$2" > $E/prefer; build ;;
 	*) fetch; probe; build ;;
 esac

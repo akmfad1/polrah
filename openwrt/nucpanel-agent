@@ -5,6 +5,7 @@
 package.path = "/usr/lib/nucpanel/?.lua;" .. package.path
 local np = require "nucpanel"
 local jsonc = require "luci.jsonc"
+local ip = require "luci.ip"
 
 local DIR = np.DIR
 local RING = 360          -- 360 x 10 s = one hour
@@ -12,7 +13,7 @@ local PERIOD = 10
 os.execute("mkdir -p " .. DIR .. " " .. np.ETC)
 
 local function ping_ms(dev, target)
-	local out = np.exec(string.format("ping -q -c 1 -W 1 -I %s %s", dev, target))
+	local out = np.exec(string.format("ping -q -c 1 -W 1 -I %s %s", np.q1(dev), np.q1(target)))
 	local avg = out:match("min/avg/max = [%d%.]+/([%d%.]+)/")
 	return avg and math.floor(tonumber(avg) + 0.5) or nil
 end
@@ -21,12 +22,12 @@ end
 -- uci nucpanel.main.tunnel_proxy (socks5h://127.0.0.1:1171) is set; empty = the router's own traffic, as Passwall2 proxies it
 local function proxy_arg()
 	local p = np.cfg("tunnel_proxy", "")
-	return p ~= "" and ("-x " .. string.format("%q", p)) or ""
+	return p ~= "" and ("-x " .. np.q1(p)) or ""
 end
 
 local function curl_ms(url, extra)
 	local out = np.trim(np.exec(string.format(
-		"curl -s -o /dev/null -m 5 %s -w '%%{http_code} %%{time_total}' %q", extra or "", url)))
+		"curl -s -o /dev/null -m 5 %s -w '%%{http_code} %%{time_total}' %s", extra or "", np.q1(url))))
 	local code, t = out:match("^(%d+) ([%d%.]+)$")
 	if code and tonumber(code) > 0 and tonumber(code) < 500 then
 		return math.floor(tonumber(t) * 1000 + 0.5)
@@ -71,17 +72,21 @@ local function public_ip(dev)
 				end
 			end
 		end
-		local out = np.trim(np.exec(string.format("curl -4 -s -m 8 %s --interface %q %q", resolve, dev, url)))
+		local out = np.trim(np.exec(string.format("curl -4 -s -m 8 %s --interface %s %s", resolve, np.q1(dev), np.q1(url))))
 		if out:match("^%d+%.%d+%.%d+%.%d+$") then return out end
 	end
 	return nil
 end
 
+-- { primary, active = interfaces, <interface> = state }, and the seconds each line still waits to be trusted by interface.
+-- Without a readable status (service stopped, file just missing) there is no active modem, and no event is made of it.
 local function failover_status()
-	local s = np.readfile("/tmp/wanfailover.status") or ""
-	local st = { primary = s:match("primary=([%w_]+)%("), active = s:match("active=([%w_]+)") }
-	for iface, state in s:gmatch("=([%w_]+)%((%w+)%)") do st[iface] = state end
-	return st
+	local s, st, wait = np.failover(), {}, {}
+	if s then
+		st.primary, st.active = s.first, s.iface
+		for _, l in ipairs(s.lines) do st[l.iface], wait[l.iface] = l.state, l.wait > 0 and l.wait or nil end
+	end
+	return st, wait
 end
 
 local function exit_label(info)
@@ -93,6 +98,9 @@ local function exit_label(info)
 	return "subscription"
 end
 
+local function str(v) return type(v) == "string" and v or "" end
+
+-- The answer comes from outside: only a real address and a two-letter country are taken.
 local function query_exit()
 	local primary = np.cfg("ipinfo_url", "https://ipapi.co/json/")
 	local urls = { primary }
@@ -101,14 +109,14 @@ local function query_exit()
 	end
 	urls[#urls + 1] = "https://ipwho.is/"
 	for _, url in ipairs(urls) do
-		local j = jsonc.parse(np.exec("curl -4 -s -m 8 " .. proxy_arg() .. " " .. string.format("%q", url)))
-		if j and j.ip and j.ip ~= "" and j.status ~= 429 and j.success ~= false then
-			local connection = j.connection or {}
+		local j = jsonc.parse(np.exec("curl -4 -s -m 8 " .. proxy_arg() .. " " .. np.q1(url)))
+		if type(j) == "table" and str(j.ip):match("^[%x:.]+$") and ip.new(j.ip) and j.status ~= 429 and j.success ~= false then
+			local connection = type(j.connection) == "table" and j.connection or {}
 			return {
 				ip = j.ip,
-				country = j.country_code or j.country or "",
-				city = j.city or "",
-				org = j.org or connection.org or "",
+				country = str(j.country_code or j.country):match("^%a%a$") or "",
+				city = str(j.city),
+				org = str(j.org or connection.org),
 			}
 		end
 	end
@@ -156,7 +164,7 @@ local function hilink_signal(host)
 	local tok = np.exec(string.format("curl -s -m 4 http://%s/api/webserver/SesTokInfo", host))
 	local ses = tok:match("<SesInfo>(.-)</SesInfo>") or ""
 	local tk = tok:match("<TokInfo>(.-)</TokInfo>") or ""
-	local hdr = string.format("-H 'Cookie: %s' -H '__RequestVerificationToken: %s'", ses, tk)
+	local hdr = "-H " .. np.q1("Cookie: " .. ses) .. " -H " .. np.q1("__RequestVerificationToken: " .. tk)
 	local st = np.exec(string.format("curl -s -m 4 %s http://%s/api/monitoring/status", hdr, host))
 	local bars = tonumber(st:match("<SignalIcon>(%d+)</SignalIcon>") or "")
 	if not bars then return nil end
@@ -226,7 +234,8 @@ local function traffic_sample(now)
 	local cur = {}
 	for _, s in ipairs(st.stat or {}) do
 		local tag, dir = (s.name or ""):match("^outbound>>>(.+)>>>traffic>>>(%a+)link$")
-		if tag and tag ~= "api" and tag ~= "l-both" then   -- l-both loops back into the l-<line> outbounds, which count it
+		-- l-both loops back into the l-<line> outbounds, which count it; the dns ones are helpers of dns-out (nuctun-gen.uc)
+		if tag and tag ~= "api" and tag ~= "l-both" and tag ~= "dns-fwd" and tag ~= "dns-out-direct" then
 			cur[tag] = cur[tag] or { d = 0, u = 0 }
 			cur[tag][dir == "down" and "d" or "u"] = tonumber(s.value) or 0
 		end
@@ -309,8 +318,9 @@ while true do
 	if now - last_pub >= 300 then
 		-- Bind each request to the modem's device: a source address alone still
 		-- follows the main routing table and returns the IP of the active uplink.
-		for _, l in ipairs(lines) do
-			pub[l.iface] = l.dev and public_ip(l.dev) or pub[l.iface]
+		local st = failover_status()
+		for _, l in ipairs(lines) do   -- not out of a dead modem: that held up every status and event for half a minute
+			pub[l.iface] = l.dev and (st[l.iface] or "up") == "up" and public_ip(l.dev) or pub[l.iface]
 		end
 		last_pub = now
 	end
@@ -343,7 +353,7 @@ while true do
 		trim_xray_logs()
 	end
 
-	local fo = failover_status()
+	local fo, wait = failover_status()
 	local pw_enabled = np.uci_get("passwall2", "@global[0]", "enabled") == "1"
 	local pw_running = np.trim(np.exec("pgrep -f passwall2/bin/xray")) ~= ""
 	local profile = np.active_profile()
@@ -355,7 +365,7 @@ while true do
 		label[l.iface] = l.label
 		modems[i] = { id = l.iface, line = l.id, name = l.label, state = fo[l.iface] or (l.info.up and "up" or "down"),
 			local_ip = l.info.ip or "", gateway = l.info.gateway or "", public_ip = pub[l.iface] or "",
-			ping = l.ping, active = (fo.active == l.iface), primary = (fo.primary == l.iface), signal = signal[l.iface] }
+			wait = wait[l.iface], ping = l.ping, active = (fo.active == l.iface), primary = (fo.primary == l.iface), signal = signal[l.iface] }
 	end
 
 	local subs = subscriptions(now)
@@ -377,8 +387,8 @@ while true do
 	np.writejson(DIR .. "/status.json", status)
 
 	-- events on change
-	if prev.active and prev.active ~= fo.active then
-		np.event("uplink", "active modem: " .. (label[fo.active] or fo.active or "none"))
+	if prev.active and fo.active and prev.active ~= fo.active then
+		np.event("uplink", "active modem: " .. (label[fo.active] or fo.active))
 		os.execute("touch " .. DIR .. "/refresh_exit")
 	end
 	for _, l in ipairs(lines) do
@@ -387,7 +397,7 @@ while true do
 		if prev[key] and v and prev[key] ~= v then
 			np.event("modem", l.label .. " is " .. v)
 		end
-		prev[key] = v
+		prev[key] = v or prev[key]
 	end
 	if prev.pw ~= nil and prev.pw ~= pw_running then
 		np.event("passwall", pw_running and "Passwall2 running" or "Passwall2 stopped")
@@ -399,15 +409,14 @@ while true do
 	if prev.exit_ip and exit_info.ip and prev.exit_ip ~= exit_info.ip then
 		np.event("exit", string.format("exit %s %s (%s)", exit_info.ip, exit_info.country or "?", exit_info.label or ""))
 	end
-	prev.active, prev.pw, prev.tun, prev.exit_ip = fo.active, pw_running, tunnel_ok, exit_info.ip
+	prev.active, prev.pw, prev.tun, prev.exit_ip = fo.active or prev.active, pw_running, tunnel_ok, exit_info.ip
 
-	-- daily usage baseline (first loop of each day)
-	local today = os.date("%Y-%m-%d")
+	-- daily usage baseline (first loop of each Tehran day)
+	local today = os.date("!%Y-%m-%d", now + TR_TZ)
 	local base = np.readjson(np.ETC .. "/usage_base.json")
 	if not base or base.day ~= today then
-		local nl = jsonc.parse(np.exec("nlbw -c json -g ip")) or {}
 		local hosts = {}
-		for _, row in ipairs(nl.data or {}) do hosts[row[1]] = { rx = row[3], tx = row[5] } end
+		for _, h in ipairs(np.usage()) do hosts[h.ip .. " " .. h.mac] = { rx = h.rx, tx = h.tx } end
 		np.writejson(np.ETC .. "/usage_base.json", { day = today, hosts = hosts })
 	end
 

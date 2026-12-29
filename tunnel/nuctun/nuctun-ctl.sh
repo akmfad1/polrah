@@ -4,13 +4,13 @@
 #   prepare            generate + test the xray config, write the client dnsmasq config (called by the init script)
 #   start|stop         /etc/init.d/nuctun start|stop (stop also removes the redirect)
 #   reload             regenerate, then respawn xray with the new config (redirect stays: connections fail closed meanwhile)
-#   refresh_set        rebuild direct4 and the rules of the line:* lists from geoip.dat and the lists (atomic; the redirect never lapses)
+#   refresh_set        rebuild direct4, the rules of the line:* lists and the devices of the rules from geoip.dat and the lists (atomic; the redirect never lapses)
 #   dns_reload         rewrite the dnsmasq config (new kill switch nftset lines) and respawn it
 #   up SCOPE [GUARD]   nft table inet nuctun. SCOPE = a LAN IP (one test device) or `all` (every br-lan client).
 #                      GUARD seconds (default 600 for an IP, none for all): the redirect removes itself unless `keep` is run
 #   up_when_ready SCOPE   wait for xray, then up SCOPE without guard (init script, uci nuctun.main.redirect)
 #   force              a line:* list changed its modem live: refresh_set + the dnsmasq lines
-#   both               pin the balancer of dest line:both to the better modem (up > noext > down), or release it (wanfailover calls this)
+#   both               pin the balancer of dest line:both to the active modem while the others are worse or not trusted yet, or release it (wanfailover calls this)
 #   count              add the bypass counters (traffic that skips xray) to a table made without them
 #   down | keep | status
 D=/tmp/nuctun; SRC=/etc/nuctun/nuctun.json; FORCE=/etc/nuctun/nuctun-force.uc; MARK=0x6e75; RT=998; GEO=/usr/share/v2ray
@@ -37,8 +37,8 @@ dev_match() { [ "$(cat $D/dev 2>/dev/null)" = all ] && all_match || echo 'ip sad
 # IPv4 (plus the private ranges): never redirected. $1 = 6: the only IPv6 ranges the LAN devices may reach.
 direct_elems() {
 	{
-		# rules switched off (off: true) are skipped
-		for e in $(SRC=$SRC ucode -e 'for (let l in json(require("fs").readfile(getenv("SRC"))).lists) if (l.dest == "direct" && !l.off) print(join("\n", l.entries), "\n");'); do
+		# rules switched off (off: true) are skipped, and those limited to devices: these ranges go straight out for everybody
+		for e in $(SRC=$SRC ucode -e 'for (let l in json(require("fs").readfile(getenv("SRC"))).lists) if (l.dest == "direct" && !l.off && !l.devices) print(join("\n", l.entries), "\n");'); do
 			case $e in
 			geoip:private) ;;
 			geoip:*) geoview -type geoip -input $GEO/geoip.dat -list "${e#geoip:}" -ipv$([ "$1" = 6 ] && echo 4 || echo 6)=false -lowmem=true ;;
@@ -61,17 +61,36 @@ force_nft() {
 	echo "	chain force_udp {"; ucode $FORCE udp "$1"; echo "	}"
 }
 
+# where redirected traffic goes in xray: a device named in a rule to its own inbound, picked by its MAC, all others to 2101
+dev_nft() {
+	echo "	map dev_port { type ether_addr : inet_service; }"
+	echo "	set dev_all { type ether_addr; }"
+	echo "	chain to_tcp {"
+	echo "		meta l4proto tcp redirect to :ether saddr map @dev_port"
+	echo "		meta l4proto tcp redirect to :2101"
+	echo "	}"
+	echo "	chain to_udp {"
+	echo "		meta l4proto udp meta mark set $MARK tproxy ip to :ether saddr map @dev_port accept"
+	echo "		meta l4proto udp meta mark set $MARK tproxy ip to :2101 accept"
+	echo "	}"
+}
+dev_swap() { echo "flush map inet nuctun dev_port"; echo "flush set inet nuctun dev_all"; ucode $FORCE dev; }
+
 # IPv6 of the LAN devices (they have it only with ipv6-mode lan). nuctun redirects IPv4 only, so IPv6 goes to the direct
 # destinations and nowhere else: anything foreign is refused at once and the device falls back to IPv4 (the tunnel), no leak.
 # After fw4 (filter + 1), so the kill switch sees and counts its addresses first. $1 = direct_elems 6
 v6_nft() {
 	echo "	set direct6 { type ipv6_addr; flags interval; auto-merge; elements = { $1 } }"
 	echo "	set direct_d6 { type ipv6_addr; flags timeout; timeout 1d; }"   # filled by the client dnsmasq (nuctun-force.uc dns)
-	echo "	chain v6_out {"
-	echo "		ip6 daddr @direct6 counter name \"bypass_up\" accept"
-	echo "		ip6 daddr @direct_d6 counter name \"bypass_up\" accept"
+	echo "	chain v6_no {"
 	echo "		meta l4proto tcp counter reject with tcp reset"
 	echo "		counter reject with icmpv6 type admin-prohibited"
+	echo "	}"
+	echo "	chain v6_out {"
+	echo "		ether saddr @dev_all goto v6_no"   # over IPv4, where xray sees it
+	echo "		ip6 daddr @direct6 counter name \"bypass_up\" accept"
+	echo "		ip6 daddr @direct_d6 counter name \"bypass_up\" accept"
+	echo "		goto v6_no"
 	echo "	}"
 	echo "	chain v6 { type filter hook forward priority filter + 1; policy accept"
 	echo "		iifname \"br-lan\" meta nfproto ipv6 jump v6_out"
@@ -79,14 +98,16 @@ v6_nft() {
 	echo "	}"
 }
 
-# swap direct4, direct6 and the force chains in one nft transaction (no gap without redirect); after geoip.dat or list changes
+# swap direct4, direct6, the devices and the force chains in one nft transaction (no gap without redirect); after geoip.dat or list changes
 refresh_set() {
 	nft list table inet nuctun >/dev/null 2>&1 || return 0
+	nft list chain inet nuctun to_tcp >/dev/null 2>&1 || { sh $0 up_when_ready "$(cat $D/dev)"; return; }   # made by an older version
 	E=$(direct_elems); E6=$(direct_elems 6)
 	enough "$E" && enough "$E6" || { echo "geoip set is empty or too small, kept the old one"; return 1; }
 	{
 		printf 'flush set inet nuctun direct4\nadd element inet nuctun direct4 { %s }\n' "$E"
 		printf 'flush set inet nuctun direct6\nadd element inet nuctun direct6 { %s }\n' "$E6"
+		dev_swap
 		echo "flush chain inet nuctun force_tcp"; echo "flush chain inet nuctun force_udp"
 		echo "table inet nuctun {"; force_nft "$(dev_match)"; echo "}"
 	} > $D/refresh.nft
@@ -111,6 +132,7 @@ write_dnsmasq() {
 	{
 		echo "port=2104"; echo "interface=br-lan"; echo "bind-dynamic"; echo "no-resolv"; echo "no-hosts"
 		echo "server=127.0.0.1#2102"; echo "cache-size=1000"; echo "address=/use-application-dns.net/"
+		echo "edns-packet-max=4096"   # xray hands over a big answer (TXT) in one packet; the default 1232 made it SERVFAIL
 		echo "domain-needed"; echo "bogus-priv"; echo "domain=lan"; echo "local=/lan/"; echo "expand-hosts"; echo "addn-hosts=/tmp/hosts"
 		echo "log-queries"; echo "log-facility=$D/dns.log"   # IP -> name map for the API path view
 		echo "user=dnsmasq"; echo "group=dnsmasq"
@@ -140,10 +162,10 @@ sync_dnsmasq() {
 
 pin_both() {
 	alive $D/xray.pid || return 0
-	S=$(cat /tmp/wanfailover.status 2>/dev/null)
-	# all modems in the same state: no pin; else the first one with the best state (iface -> line id: uci wanfailover)
-	I=$(echo "$S" | grep -o '[A-Za-z0-9_]*([a-z]*)' | sed 's/(up)/ 2/; s/(noext)/ 1/; s/([a-z]*)/ 0/' |
-		awk 'NR == 1 { b = f = $2; i = $1 } $2 != f { d = 1 } $2 > b { b = $2; i = $1 } END { if (d) print i }')
+	# all modems in the same state and none still waiting to be trusted: no pin; else the active one, always the best
+	# (iface -> line id: uci wanfailover)
+	I=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^(primary|backup)=/) { s = $i; sub(/.*\(/, "", s); if (f == "") f = s; if (s != f) d = 1 }
+		else if ($i ~ /^wait=/) d = 1; else if ($i ~ /^active=/) a = substr($i, 8) } END { if (d) print a }' /tmp/wanfailover.status 2>/dev/null)
 	P=-r
 	[ -z "$I" ] || P=l-$(uci show wanfailover | sed -n "s/^wanfailover\.\([a-z0-9]*\)\.iface='$I'$/\1/p")
 	[ "$P" != l- ] || P=-r
@@ -163,6 +185,7 @@ reload)
 	sh $0 prepare || exit 1
 	if alive $D/xray.pid; then
 		kill "$(cat $D/xray.pid)"   # procd respawns it with the new real.json
+		dev_swap | nft -f - 2>/dev/null   # before the new xray listens: a port may now belong to another device
 		i=0; while [ $i -lt 20 ]; do sleep 1; i=$((i+1)); alive $D/xray.pid && netstat -lnt | grep -q ':2102 ' && break; done
 	else
 		/etc/init.d/nuctun start
@@ -206,21 +229,25 @@ up|up_when_ready)
 		[ -n "$DEVSET" ] && echo "$DEVSET"
 		echo "	set direct4 { type ipv4_addr; flags interval; auto-merge; elements = { $ELEMS } }"
 		echo "	set force_d4 { type ipv4_addr; flags timeout; timeout 1d; }"
+		dev_nft
 		force_nft "$M"
 		echo "	chain dstnat { type nat hook prerouting priority dstnat - 2; policy accept"
 		echo "		$M udp dport 53 counter redirect to :2104"
 		echo "		$M tcp dport 53 counter redirect to :2104"
+		echo "		$M ether saddr @dev_all ip daddr != $PRIV tcp dport != 53 counter goto to_tcp"
 		echo "		jump force_tcp"
-		echo "		$M ip daddr != @direct4 tcp dport != 53 counter redirect to :2101"
+		echo "		$M ip daddr != @direct4 tcp dport != 53 counter goto to_tcp"
 		echo "	}"
 		# UDP chain runs AFTER Passwall2's mangle chain (priority mangle - 1): its tproxy would otherwise win; ours replaces it
 		echo "	chain mangle_pre { type filter hook prerouting priority mangle + 1; policy accept"
+		echo "		$M ether saddr @dev_all ip daddr != $PRIV udp dport != 53 counter goto to_udp"
 		echo "		jump force_udp"
-		echo "		$M ip daddr != @direct4 udp dport != 53 counter meta mark set $MARK tproxy ip to :2101 accept"
+		echo "		$M ip daddr != @direct4 udp dport != 53 counter goto to_udp"
 		echo "	}"
 		count_nft "$M"
 		v6_nft "$ELEMS6"
 		echo "}"
+		ucode $FORCE dev
 	} > $D/nuctun.nft
 	nft -c -f $D/nuctun.nft || exit 1
 	if [ "$(cat $D/dev 2>/dev/null)" = "$SCOPE" ]; then rm -f $D/guard.pid; else down; fi

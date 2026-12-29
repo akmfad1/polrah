@@ -70,6 +70,7 @@ done
 cp "$ROUTER"/openwrt/{install-nucpanel.sh,nucpanel*,killswitch,ipv6-mode,wan-primary,wanfailover*} \
 	"$ROUTER"/tunnel/nuctun/{nuctun.default.json,nuctun.init,nuctun.cgi,nuctun-*} $ASSET/{geoip,geosite}.dat $S/geoview-* $R/
 tar -C $T -czf $SHARE/web/router.tgz.new nucpanel-inst; mv -f $SHARE/web/router.tgz.new $SHARE/web/router.tgz
+sha256sum $SHARE/web/router.tgz | cut -c1-64 > $SHARE/web/router.sha256
 
 NET=$($SHARE/netcfg.py show)   # a new server: made from the network cards found
 [ -s $E/panel.token ] || (umask 077; openssl rand -hex 24 > $E/panel.token)
@@ -78,19 +79,24 @@ new=
 if [ ! -s $E/panel.pass ]; then
 	new=1
 	echo pass > $E/setup
+	(umask 077; : > $E/https_only)   # an older server answers plain HTTP too until "v2ray-api --token new" and "done"
 	v2ray-api --setpass >/dev/null
 fi
 
 systemctl daemon-reload
 systemctl enable -q nucpanel-net.service nucpanel-v2ray.service nucpanel-awg.service nucpanel-v2ray-api.service nucpanel-v2ray-update.timer
 systemctl start nucpanel-net.service nucpanel-v2ray.service nucpanel-v2ray-update.timer   # awg: awg-bridge starts it with the first vpn:// node
+# an update: the running xray gets the config of the new version now, not with the next round of the timer (6 h)
+[ ! -s $E/xray/config.json ] || V2_WAIT=120 v2ray-update --build || echo "WARNING: xray config not rebuilt, see above"
 systemctl restart nucpanel-v2ray-api.service
 
-url=http://$(jq -r .lan.ip <<< "$NET"):8780
-for i in {1..20}; do curl -fs -m 2 -o /dev/null $url/app/ && break; sleep 0.5; done
-curl -fs -m 2 -o /dev/null $url/app/ || die "the panel does not answer, see: journalctl -u nucpanel-v2ray-api"
+url=https://$(jq -r .lan.ip <<< "$NET"):8780
+for i in {1..20}; do curl -fs --cacert $E/tls/ca.crt -m 2 -o /dev/null $url/app/ 2>/dev/null && break; sleep 0.5; done
+curl -fsS --cacert $E/tls/ca.crt -m 2 -o /dev/null $url/app/ || die "the panel does not answer, see: journalctl -u nucpanel-v2ray-api"
 echo
 echo "Panel: $url/app/"
+echo "The browser warns until the certificate of this server is installed once on each device (panel, settings page)."
+openssl x509 -in $E/tls/ca.crt -noout -fingerprint -sha256 | sed 's/.*=/Its SHA-256: /'
 if [ -n "$new" ]; then
 	sed -n '/^user/p;/^password/p' /root/v2ray-panel-login.txt
 	rm -f /root/v2ray-panel-login.txt

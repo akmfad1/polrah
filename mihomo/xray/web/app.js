@@ -216,15 +216,21 @@ function groupChip(t) {
   if (g.startsWith('backup:')) return chip('پشتیبان: ' + tunName(tunById(g.slice(7).replace(/_other\d*$/, ''))) + other, 'warn');
   return chip(g);
 }
+const autoLine = () => S.status && S.status.follow ? 'همراه مودم فعال روتر' : 'مودم ترجیحی';   // line: auto
+// states of the modems (wanfailover): m = {state, wait: seconds until it is trusted again}
+const stModem = (x) => ({ up: 'وصل', noext: 'خارجی قطع', noweb: 'وب باز نمی‌شود', down: 'قطع' })[x] || 'نامعلوم';
+const leftT = (s) => s < 90 ? s + ' ثانیه' : Math.round(s / 60) + ' دقیقه';
+const modemT = (m) => m.state === 'up' && m.wait ? 'وصل، در انتظار پایداری (' + leftT(m.wait) + ' مانده)' : stModem(m.state);
+const modemCls = (m) => m.state !== 'up' ? 'bad' : m.wait ? 'warn' : 'ok';
 function lineSetting(t) {
   if (t.chain) return 'زنجیره از ' + nodeName(t.chain.front) + ' (' + LN[t.chain.line] + ')';
   if (t.line === 'both') return LN.both + ' با هم (تجمیع)';
-  const l = t.line === 'auto' ? 'مودم ترجیحی' : LN[t.line];
+  const l = t.line === 'auto' ? autoLine() : LN[t.line];
   return l + (t.strict_line ? '، فقط همین' : '، دیگری پشتیبان');
 }
 
 // live state of a node on one modem; null = not watched (only nodes of tunnels in service are)
-const aliveChip = (n, l) => n.alive[l] == null ? h('span', { class: 'mut', title: 'پایش نمی‌شود: در هیچ تونل روشنی روی این مودم نیست' }, '—') : n.alive[l] ? ms(n.delay[l]) : chip('مرده', 'bad');
+const aliveChip = (n, l) => n.alive[l] == null ? h('span', { class: 'mut', title: 'پایش نمی‌شود: در هیچ تونل روشنی روی این مودم نیست، یا این مودم فعلاً کنار گذاشته شده است' }, '—') : n.alive[l] ? ms(n.delay[l]) : chip('مرده', 'bad');
 
 // ---------- dashboard ----------
 function lineStats(line) {
@@ -243,10 +249,15 @@ function activeIssues() {   // ranked active problems across API, router, modems
   if (S.routerErr) add({ id: 'router_err', rank: 0, cls: 'bad', title: 'روتر پاسخ نمی‌دهد', sub: S.routerErr, act: 'بخش روتر', on: () => switchTab('router') });
   if (S.router && !S.router.running) add({ id: 'nuctun_off', rank: 0, cls: 'bad', title: 'nuctun روتر خاموش است', sub: 'ترافیک دستگاه‌ها الان از تونل عبور نمی‌کند', act: 'بخش روتر', on: () => switchTab('router') });
   for (const m of (S.router && S.router.modems) || []) {
-    if (m.state === 'up') continue;
-    const nm = MN[m.id] || m.name || m.id, down = m.state !== 'noext';
-    add({ id: 'modem:' + m.id, rank: down ? 0 : 1, cls: down ? 'bad' : 'warn', title: down ? 'مودم ' + nm + ' قطع است' : 'اینترنت خارجی ' + nm + ' قطع است',
-      sub: [m.active ? 'مودم فعال روتر' : m.primary ? 'مودم اصلی' : 'پشتیبان', m.ping ? 'پینگ داخلی ' + m.ping + ' ms' : ''].filter(Boolean).join(' · ') || 'وضعیت از wanfailover',
+    const nm = MN[m.id] || m.name || m.id, down = m.state !== 'noext' && m.state !== 'noweb';
+    if (m.state === 'up') {
+      const a = S.router.modems.find((x) => x.active);
+      if (m.wait && m.primary && a) add({ id: 'modem_wait:' + m.id, rank: 2, cls: 'warn', title: 'منتظر پایدار شدن مودم ' + nm + '، ' + leftT(m.wait) + ' مانده',
+        sub: 'دوباره وصل شده است؛ اگر آرام بماند روتر و تونل‌ها خودشان به آن برمی‌گردند. اکنون روی ' + (MN[a.id] || a.name), act: 'تنظیم زمان‌ها', on: () => switchTab('lines') });
+      continue;
+    }
+    add({ id: 'modem:' + m.id, rank: down ? 0 : 1, cls: down ? 'bad' : 'warn', title: down ? 'مودم ' + nm + ' قطع است' : m.state === 'noweb' ? 'وب روی مودم ' + nm + ' باز نمی‌شود؛ شاید بسته تمام شده' : 'اینترنت خارجی ' + nm + ' قطع است',
+      sub: [m.state === 'noweb' ? 'پینگ جواب می‌دهد ولی هیچ صفحه‌ای نمی‌آید' : '', m.active ? 'مودم فعال روتر' : m.primary ? 'مودم اصلی' : 'پشتیبان', m.ping ? 'پینگ داخلی ' + m.ping + ' ms' : ''].filter(Boolean).join(' · ') || 'وضعیت از wanfailover',
       act: 'رویدادها', on: () => { S.evTab = 'hist'; switchTab('events'); } });
   }
   const onTuns = (S.tunnels || []).filter((t) => !t.off);
@@ -324,10 +335,13 @@ function renderDash(b) {
   const lines = h('div', { class: 'grid2 lines' }, LINES.map((l) => {
     const s = lineStats(l);
     const pct = s.total ? Math.round(100 * s.live / s.total) : 0;
+    const m = ((S.status && S.status.modems) || { lines: {} }).lines[l] || { use: true };
+    if (!m.use) return h('div', { class: 'card line-box', title: 'هیچ تونلی جز آن‌ها که فقط به این مودم بسته‌اند از آن نمی‌رود و گره‌هایش آزموده نمی‌شوند' },
+      h('div', { class: 'line-card' }, h('b', {}, 'مودم ' + LN[l]), chip('کنار گذاشته', 'warn'), h('span', { class: 'mut' }, modemT(m))));
     return h('div', { class: 'card line-box', title: 'گره‌های زنده روی مودم ' + LN[l] },
       h('div', { class: 'line-card' },
         h('b', {}, 'مودم ' + LN[l]),
-        pre === l ? chip('ترجیحی', 'acc') : chip('پشتیبان'),
+        pre === l ? chip(S.status.follow ? 'همراه روتر' : 'ترجیحی', 'acc') : chip('پشتیبان'),
         h('span', { class: 'big num ' + (s.live ? '' : 'bad') }, s.live + ' / ' + s.total),
         h('span', { class: 'mut xs' }, 'گره زنده'),
         h('span', { class: 'spacer' }),
@@ -413,6 +427,12 @@ const tunFlag = (t) => flagSvg(t && (t.country_tunnel ? t.id : (t.active && t.ac
 const ibtn = (ic, title, on, cls, extra) => btn(sv('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' }, sv('path', { d: ICONS[ic] })), on, 'ico ' + (cls || ''), { title, 'aria-label': title, ...(extra || {}) });
 const devName = (ip, M = S.macs) => { const n = S.devNames || {}, m = (M || {})[ip]; return (m && n[m]) || n[ip] || (m && (S.devAuto || {})[m]) || ip; };   // LAN device name (typed by MAC, else by IP; else the name the device announces), else the IP; M = ip -> MAC (history: MACs of that day)
 const devLabel = (ip, M) => { const n = devName(ip, M); return n === ip ? ip : n + ' · ' + ip; };
+// rules for single devices (field devices of a list: MACs)
+const macName = (m) => { const ip = Object.keys(S.macs || {}).find((x) => S.macs[x] === m && isLan(x)); return ip ? devName(ip) : (S.devNames || {})[m] || (S.devAuto || {})[m] || m; };
+const devRules = (m) => ((S.rlists || {}).lists || []).filter((l) => m && !l.off && (l.devices || []).includes(m));
+const devRuleChips = (m) => devRules(m).map((l) => chip('قانون ' + l.name + ' ← ' + destName(l.dest), 'acc'));
+const knownMacs = () => [...new Set([...Object.keys(S.macs || {}).filter((ip) => isLan(ip) && ip !== location.hostname).map((ip) => S.macs[ip]), ...Object.keys(S.devNames || {}).filter((k) => k.includes(':')),
+  ...((S.rlists || {}).lists || []).flatMap((l) => l.devices || [])])].sort((a, b) => macName(a).localeCompare(macName(b), 'fa'));
 const lri = (s) => '⁦' + s + '⁩';   // numbers inside Persian SVG text, or they flip
 function showPaths(tag, m, dev) {   // map node click: paths tab, live paths filtered on this outbound (paths keys: tunnel DE, line zlt, bypass ...), modem or device
   const out = !tag ? '' : /^o-/.test(tag) ? 'tunnel ' + tag.slice(2).toUpperCase() : /^l-/.test(tag) ? 'line ' + tag.slice(2) : tag;
@@ -503,8 +523,8 @@ function netMap() {
     if (sp.block) bn.act = true;
     flows.push({ tags: ['block'], path: ['block'], cls: 'blk', dim: !sp.block });
   }
-  modems.forEach((m) => { node('m:' + m.id, 2, (MN[m.id] || m.name) + (m.active ? ' ★' : ''), (m.state === 'up' ? 'ok' : 'bad') + (on && m.active ? ' cur' : ''), [],
-    [stModem(m.state), m.ping ? lri(m.ping + ' ms') : '', m.active ? 'مودم فعال روتر' : m.primary ? 'مودم اصلی' : ''].filter(Boolean).join(' · ')).act = true; });
+  modems.forEach((m) => { node('m:' + m.id, 2, (MN[m.id] || m.name) + (m.active ? ' ★' : ''), modemCls(m) + (on && m.active ? ' cur' : ''), [],
+    [modemT(m), m.ping ? lri(m.ping + ' ms') : '', m.active ? 'مودم فعال روتر' : m.primary ? 'مودم اصلی' : ''].filter(Boolean).join(' · ')).act = true; });
   modems.forEach((m) => {   // the server's own NIC on this modem: node tests, speed tests and its tunnels (not seen by the router)
     const c = (S.nics || {})[MID[m.id]]; if (!c) return;
     const n = N['m:' + m.id]; n.extra = [HOST + ' ', pair(c.down, c.up, fmtRate)];
@@ -661,7 +681,7 @@ function netMap() {
     const go = isDim ? null : n.id === 'direct' ? 'any-direct' : (n.col === 1 || n.col === 3) && n.tags.length === 1 && !n.tags[0].startsWith('idle:') ? n.tags[0] : null;   // click: real connections of this exit
     // modem: real connections leaving through it; router: the router tab
     const click = isDim ? null : go ? () => showPaths(go) : n.ip ? () => showPaths('', '', n.ip) : n.col === 2 ? () => showPaths('', n.id.slice(2)) : n.col === 0 ? () => { S.nmHover = false; switchTab('router'); } : null;
-    const hint = isDim ? 'غیرفعال · کشیدن با موس: تنظیم محل روی نقشه' : go ? 'کلیک: اتصال‌های واقعی این خروجی' : n.ip ? 'کلیک: اتصال‌های این دستگاه' : n.col === 2 ? 'کلیک: اتصال‌های واقعی که از این مودم می‌روند' : n.col === 0 ? 'کلیک: زبانه روتر' : '';
+    const hint = isDim ? 'غیرفعال · کشیدن با موس: تنظیم محل روی نقشه' : go ? 'کلیک: اتصال‌های واقعی این خروجی' : n.ip ? 'کلیک: اتصال‌های این دستگاه' + devRules((S.macs || {})[n.ip]).map((l) => ' · قانون ' + l.name + ' ← ' + destName(l.dest)).join('') : n.col === 2 ? 'کلیک: اتصال‌های واقعی که از این مودم می‌روند' : n.col === 0 ? 'کلیک: زبانه روتر' : '';
     const name = sv('tspan', { class: 'nm-name' }, n.label, n.ms ? sv('tspan', { class: 'nm-ms ' + (n.ms < 800 ? 'ok' : n.ms < 1600 ? 'warn' : 'bad') }, ' · ' + lri(n.ms + ' ms')) : null, n.col === 3 && total ? sv('tspan', { class: 'nm-pct' }, ' · ' + lri(Math.round(n.tags.reduce((s, t) => s + val(t), 0) * 100 / total) + '%')) : null);
     const ic = sv('g', { class: 'nm-ic', visibility: 'hidden' }, sv('rect', { width: 18, height: 18, rx: 5 }),
       sv('path', { d: IC[['router', 'tun', 'modem', null, 'dev'][n.col] || (n.id === 'block' ? 'block' : 'exit')], transform: 'translate(3 3) scale(.5)' }));
@@ -806,10 +826,9 @@ function netMap() {
 
 // ---------- system health (phase 3): GET /health = the tunnel server + router (nucpanel a=health, nuctun status, geo), every minute ----------
 const agoT = (now, t) => { const s = Math.max(0, now - t); return s < 5400 ? Math.round(s / 60) + ' دقیقه پیش' : s < 172800 ? Math.round(s / 3600) + ' ساعت پیش' : Math.round(s / 86400) + ' روز پیش'; };
-const stModem = (x) => x === 'up' ? 'وصل' : x === 'noext' ? 'خارجی قطع' : 'قطع';   // states of wanfailover
-const foText = (s) => {   // /tmp/wanfailover.status: primary=lan(up) backup=wan2(up) [backup=…] active=lan <time>
+const foText = (s) => {   // /tmp/wanfailover.status: primary=lan(up) backup=wan2(up) [backup=…] active=lan [wait=wan2] <time>
   const nm = (i) => MN[i] || LN[i] || i, a = (s || '').match(/active=(\w+)/);
-  const ms = [...(s || '').matchAll(/(primary|backup)=(\w+)\((\w+)\)/g)].map((m) => (m[1] === 'primary' ? 'اصلی ' : 'پشتیبان ') + nm(m[2]) + ' (' + stModem(m[3]) + ')');
+  const ms = [...(s || '').matchAll(/(primary|backup)=(\w+)\((\w+)\)/g)].map((m) => (m[1] === 'primary' ? 'اصلی ' : 'پشتیبان ') + nm(m[2]) + ' (' + stModem(m[3]) + (s.includes(' wait=' + m[2] + ' ') ? '، در انتظار پایداری' : '') + ')');
   return a && ms.length ? ms.join(' · ') + ' · فعال ' + nm(a[1]) : s || '—';
 };
 const upT = (s) => s >= 86400 ? Math.floor(s / 86400) + ' روز' : Math.floor(s / 3600) + ' ساعت';
@@ -876,8 +895,10 @@ const tunEvents = () => (S.events || []).map((e) => ({ t: e.t, src: 'tun', ids: 
 // [kind, pattern, text, notify 0 none / 1 info / 2 warning (used by the Delphi tray only)]; first match of the kind wins,
 // the text replaces the whole event text, $1.. are the pattern's groups, @1.. the same as the name of a modem; no match: 'kind: text'.
 const R_EV = [
+  ['uplink', '^active modem: none$', 'هیچ مودمی کار نمی‌کند', 2],
   ['uplink', '^active modem: (.+)$', 'مودم فعال عوض شد: @1', 1],
   ['modem', '^(.+) is noext$', 'اینترنت خارجی @1 قطع شد', 2],
+  ['modem', '^(.+) is noweb$', 'وب روی @1 باز نمی‌شود؛ شاید بسته تمام شده', 2],
   ['modem', '^(.+) is down$', '@1 قطع شد', 2],
   ['modem', '^(.+) is up$', '@1 وصل شد', 1],
   ['lines', '^lines saved$', 'فهرست مودم‌های روتر ذخیره شد', 0],
@@ -908,8 +929,10 @@ const R_EV = [
   ['nuctun', '^list (.+): block$', 'قانون $1: مسدود', 0],
   ['nuctun', '^list (.+): tunnel$', 'قانون $1: تونل پیش‌فرض', 0],
   ['nuctun', '^list (.+): tunnel:(.+)$', 'قانون $1: تونل $2', 0],
+  ['nuctun', '^list (.+): line:(.+)$', 'قانون $1: @2', 0],
   ['nuctun', '^DNS: tunnel (.+), direct (.+)$', 'DNS روتر: تونل $1، مستقیم $2', 0],
   ['nuctun', '^redirect (\\S+) on \\(guard (\\d+) s\\)$', 'هدایت آزمایشی $1 روشن شد (نگهبان $2 ثانیه)', 0],
+  ['nuctun', '^redirect of all devices on$', 'هدایت همه دستگاه‌ها روشن شد', 0],
   ['nuctun', '^redirect off$', 'هدایت آزمایشی خاموش شد', 0],
   ['nuctun', '^geo source: (.+)$', 'منبع فایل‌های geo: $1', 0],
   ['mozilla', '^(.+) location -> recommended$', 'مکان Mozilla $1: پیشنهادی', 0],
@@ -1190,13 +1213,15 @@ function fmtDurFa(sec) {
   const h0 = Math.floor(sec / 3600), d0 = Math.floor(h0 / 24);
   return d0 ? d0 + ' روز' + (h0 % 24 ? ' و ' + (h0 % 24) + ' ساعت' : '') : h0 ? h0 + ' ساعت' : Math.max(1, Math.round(sec / 60)) + ' دقیقه';
 }
-function bucketHist(rows, rk) {   // evenly spaced buckets; worst hourly state wins so outages are never averaged away
-  const [, , step, count] = HRANGES.find((x) => x[0] === rk) || HRANGES[1];
+function bucketHist(rows, [, , step, count]) {   // evenly spaced buckets; worst hourly state wins so outages are never averaged away
   const end = Math.floor(Date.now() / 1000 / step), map = new Map();
   for (const r of rows) {
-    const k = Math.floor(r.t / step), b = map.get(k) || { n: 0, up: 0, sumMs: 0, cntMs: 0, worst: 100, lastOk: 0 };
+    const k = Math.floor(r.t / step), b = map.get(k) || { n: 0, up: 0, sumMs: 0, cntMs: 0, worst: 100, lastOk: 0, max: 0, lost: [] };
     b.n += r.n; b.up += r.up;
-    if (r.up && r.ms != null) { b.sumMs += r.ms * r.up; b.cntMs += r.up; }
+    const w = r.up || (r.n ? 0 : 1);   // n = 0 with a ping (line history): the state is not known, the latency is
+    if (w && r.ms != null) { b.sumMs += r.ms * w; b.cntMs += w; }
+    if (r.max) b.max = Math.max(b.max, r.max);
+    if (r.lost != null) b.lost.push(r.lost);
     if (r.up) b.lastOk = Math.max(b.lastOk, r.t);
     const hp = r.n ? Math.floor(1000 * r.up / r.n) / 10 : 100;
     if (hp < b.worst) b.worst = hp;
@@ -1205,20 +1230,20 @@ function bucketHist(rows, rk) {   // evenly spaced buckets; worst hourly state w
   const buckets = [];
   for (let i = 0; i < count; i++) {
     const k = end - count + 1 + i, t = k * step, b = map.get(k);
-    if (!b || !b.n) buckets.push({ t, step, n: 0, up: 0, pct: null, ms: null, st: 'none', lastOk: 0 });
+    const msAvg = b && b.cntMs ? Math.round(b.sumMs / b.cntMs) : null;
+    if (!b || !b.n) buckets.push({ t, step, n: 0, up: 0, pct: null, ms: msAvg, st: 'none', lastOk: 0 });
     else {
       const pct = Math.floor(1000 * b.up / b.n) / 10;
-      const msAvg = b.cntMs ? Math.round(b.sumMs / b.cntMs) : null;
       const st = b.up === 0 || b.worst < 50 ? 'bad' : b.worst < 99 ? 'warn' : 'ok';
-      buckets.push({ t, step, n: b.n, up: b.up, pct, ms: msAvg, st, lastOk: b.lastOk });
+      buckets.push({ t, step, n: b.n, up: b.up, pct, ms: msAvg, st, lastOk: b.lastOk, max: b.max, lost: b.lost.length ? Math.round(b.lost.reduce((x, v) => x + v) / b.lost.length) : null });
     }
   }
   return { step, count, buckets };
 }
 let hcGid = 0;
-function buildHistChart(rows, rk) {
-  const { step, buckets } = bucketHist(rows, rk), n = buckets.length;
-  const W = 680, L = 44, R = 12, TOP = 12, PH = 158, SG = 10, SH = 10, XH = 24, H = TOP + PH + SG + SH + XH;
+function buildHistChart(rows, range, line) {   // line: a row of the line history, n and up are seconds; its numbers stand outside the chart
+  const { step, buckets } = bucketHist(rows, range), n = buckets.length;
+  const narrow = innerWidth <= 600, W = narrow ? 320 : 680, L = 44, R = 12, TOP = 12, PH = 158, SG = 10, SH = 10, XH = 24, H = TOP + PH + SG + SH + XH;
   const pw = W - L - R, x0 = (i) => L + (i / n) * pw, xc = (i) => L + ((i + 0.5) / n) * pw, bw = pw / n;
   const msVals = buckets.map((b) => b.ms).filter((v) => v != null);
   const topY = niceY((msVals.length ? Math.max(...msVals) : 200) * 1.12), y = (v) => TOP + PH - (v / topY) * PH;
@@ -1232,14 +1257,15 @@ function buildHistChart(rows, rk) {
     grid.push(sv('line', { x1: L, x2: W - R, y1: yy, y2: yy }), sv('text', { x: L - 6, y: (y(v) + 3.5).toFixed(1) }, String(Math.round(v))));
   }
   buckets.forEach((b, i) => {
-    if (b.st === 'none' && i > firstObs && i < lastObs) bands.push(sv('rect', { class: 'hc-gap', x: x0(i).toFixed(1), y: TOP, width: Math.max(1.5, bw).toFixed(1), height: PH }));
+    if (b.st === 'none' && b.ms == null && i > firstObs && i < lastObs) bands.push(sv('rect', { class: 'hc-gap', x: x0(i).toFixed(1), y: TOP, width: Math.max(1.5, bw).toFixed(1), height: PH }));
     else if (b.st === 'bad') bands.push(sv('rect', { class: 'hc-down', x: x0(i).toFixed(1), y: TOP, width: Math.max(2, bw).toFixed(1), height: PH }));
     strips.push(sv('rect', { class: 'hc-st-' + b.st, x: (x0(i) + 0.6).toFixed(1), y: TOP + PH + SG, width: Math.max(1.5, bw - 1.2).toFixed(1), height: SH, rx: 1.5 }));
   });
-  const tickStep = Math.max(1, Math.round(n / 6));
-  for (let i = 0; i < n; i += tickStep) {
-    const b = buckets[i], lab = step >= 86400 ? DTF_DAY.format(new Date(b.t * 1000)) : fmtEvT(b.t).slice(11, 16);
-    xticks.push(sv('text', { x: xc(i).toFixed(1), y: H - 5 }, lab));
+  const dayOf = (i) => DTF_DAY.format(new Date(buckets[i].t * 1000)), byDay = step * n > 2 * 86400;   // more than two days: a label where a day starts
+  const starts = buckets.map((b, i) => i).filter((i) => !byDay || (i && dayOf(i) !== dayOf(i - 1))), tickStep = Math.max(1, Math.ceil(starts.length / (narrow ? 5 : 7)));
+  for (let j = 0; j < starts.length; j += tickStep) {
+    const i = starts[j], x = xc(i);
+    xticks.push(sv('text', { x: Math.min(x, W - 18).toFixed(1), y: H - 5 }, byDay ? dayOf(i) : fmtEvT(buckets[i].t).slice(11, 16)));
   }
   const runs = []; let run = [];
   buckets.forEach((b, i) => { if (b.ms == null) { if (run.length) runs.push(run); run = []; } else run.push([xc(i), y(b.ms)]); });
@@ -1273,7 +1299,10 @@ function buildHistChart(rows, rk) {
     if (b.ms != null) { cDot.setAttribute('cx', cx.toFixed(1)); cDot.setAttribute('cy', y(b.ms).toFixed(1)); cDot.setAttribute('visibility', 'visible'); }
     else cDot.setAttribute('visibility', 'hidden');
     const when = step >= 86400 ? fmtEvT(b.t).slice(0, 10) : fmtEvT(b.t).slice(5, 16) + (step > 3600 ? ' – ' + fmtEvT(b.t + step).slice(11, 16) : '');
-    const stRows = !b.n ? [h('div', { class: 'mut' }, 'بی‌داده (نمونه‌ای ثبت نشده)')]
+    const stRows = !b.n ? [h('div', { class: 'mut' }, 'بی‌داده (نمونه‌ای ثبت نشده)'), b.ms != null ? h('div', {}, 'تأخیر: ', ms(b.ms)) : '']
+      : line ? [h('div', {}, 'کار کرده: ', pctNum(b.pct), b.up < b.n ? h('span', { class: 'mut' }, ' · قطع ' + durS(b.n - b.up)) : ''),
+        b.ms != null ? h('div', {}, 'تأخیر: ', ms(b.ms), b.max ? h('span', { class: 'mut' }, ' · بیشترین ' + b.max) : '') : '',
+        b.lost ? h('div', {}, 'پینگ گم‌شده: ', num(b.lost + '%')) : '']
       : [h('div', {}, 'دسترس‌پذیری: ', pctNum(b.pct), ' ', h('span', { class: 'mut' }, '(' + b.up + '/' + b.n + ')')),
          h('div', {}, 'تأخیر: ', b.ms != null ? ms(b.ms) : h('span', { class: 'bad' }, 'قطع'))];
     tip.replaceChildren(h('b', {}, num(when)), ...stRows);
@@ -1295,6 +1324,8 @@ function buildHistChart(rows, rk) {
     else if (e.key === 'ArrowLeft') { e.preventDefault(); showIdx(cur < 0 ? n - 1 : Math.max(0, cur - 1)); }
     else if (e.key === 'Escape') showIdx(-1);
   });
+  const hint = h('div', { class: 'hc-hint' }, h('span', {}, 'برای دیدن عدد دقیق هر بازه، روی نمودار حرکت کنید (یا کلید ← / →).'), h('span', {}, 'باند خاکستری: بی‌داده · باند قرمز: قطعی'));
+  if (line) return h('div', {}, wrap, hint);
   // Compute range KPIs from buckets
   let totN = 0, totUp = 0, sumMs = 0, cntMs = 0, lastOk = 0, maxDown = 0, curDown = 0;
   for (const b of buckets) {
@@ -1308,7 +1339,7 @@ function buildHistChart(rows, rk) {
     h('div', { class: 'hc-kpi' }, h('span', {}, 'میانگین تأخیر'), h('b', {}, cntMs ? ms(Math.round(sumMs / cntMs)) : h('span', { class: 'mut' }, '—')), h('small', {}, p95 != null ? num('P95: ' + p95 + ' ms') : '—')),
     h('div', { class: 'hc-kpi' }, h('span', {}, 'آخرین موفقیت'), h('b', {}, lastOk ? agoT(Math.floor(Date.now() / 1000), lastOk) : '—'), h('small', {}, lastOk ? num(fmtEvT(lastOk).slice(5, 16)) : 'در این بازه')),
     h('div', { class: 'hc-kpi' }, h('span', {}, 'طولانی‌ترین قطعی'), h('b', { class: maxDown ? 'bad' : 'ok' }, fmtDurFa(maxDown)), h('small', {}, maxDown ? 'قطعی پیوسته در بازه' : 'قطعی پیوسته ثبت نشد')));
-  return h('div', {}, wrap, h('div', { class: 'hc-hint' }, h('span', {}, 'برای دیدن عدد دقیق هر بازه، روی نمودار حرکت کنید (یا کلید ← / →).'), h('span', {}, 'باند خاکستری: بی‌داده · باند قرمز: قطعی')), kpis);
+  return h('div', {}, wrap, hint, kpis);
 }
 function histDialog(key, title) {
   const lines = key.startsWith('t:') ? [['', 'کل تونل (همه مودم‌ها و پشتیبان)'], ...lineOpts()] : lineOpts();
@@ -1327,7 +1358,7 @@ function histDialog(key, title) {
         const part = tests.filter((r) => r.t > now - d * 86400), ok = part.filter((r) => r.ok).length;
         return h('span', {}, h('span', { class: 'mut' }, name + ': '), part.length ? num(ok + '/' + part.length, ok === part.length ? 'ok' : ok ? 'warn' : 'bad') : h('span', { class: 'mut' }, '—'));
       }));
-      out.replaceChildren(bar, buildHistChart(rows, rk), sumRow,
+      out.replaceChildren(bar, buildHistChart(rows, HRANGES.find((x) => x[0] === rk)), sumRow,
         h('h2', { class: 'mt3' }, 'آزمون‌های دستی'),
         h('div', { class: 'ev' }, tests.length
           ? tests.slice(0, 40).map((r) => h('div', {}, h('time', {}, fmtEvT(r.t)), r.line ? h('span', { class: 'mut' }, LN[r.line]) : null, resultLine(r)))
@@ -1485,8 +1516,13 @@ function editTunnel(t) {
     const bothBox = h('div', { class: st.line === 'both' ? '' : 'hide' }, h('div', { class: 'row' }, h('span', { class: 'mut' }, 'گره'), bothSel),
       h('div', { class: 'mut small' }, 'اتصال‌ها بین مودم‌ها پخش می‌شوند ولی همه از همین گره و با یک IP بیرون می‌روند. دانلود چنداتصالی (مثل IDM) سرعت مودم‌ها را جمع می‌کند، یک اتصال تنها سریع‌تر نمی‌شود. از حجم همه مودم‌ها مصرف می‌شود.'));
     const strictBox = h('label', { class: 'chk' + (st.line === 'both' ? ' hide' : '') }, h('input', { type: 'checkbox', checked: st.strict, onchange: (e) => { st.strict = e.target.checked; } }), 'فقط همین مودم (بدون رفتن به مودم دیگر)');
-    const lineBox = [h('div', { class: 'row' }, seg([['auto', 'مودم ترجیحی'], ...lineOpts(), ...(LINES.length > 1 ? [['both', LN.both + ' (تجمیع)']] : [])], st.line, (v) => {
-      st.line = v; bothBox.classList.toggle('hide', v !== 'both'); strictBox.classList.toggle('hide', v === 'both'); }), strictBox), bothBox];
+    const lineHelp = h('div', { class: 'mut small' }), helpT = () => lineHelp.replaceChildren(useChain.checked ? 'زنجیره همیشه از مودم گره جلویی خودش می‌رود و با روتر جابه‌جا نمی‌شود.'
+      : st.line === 'both' ? 'مودمی که قطع است، وب ندارد یا هنوز پایدار نشده، تا سالم شدنش کنار می‌ماند.'
+        : st.strict ? (st.line === 'auto' ? 'فقط از ' + autoLine() + '؛ اگر آن‌جا گره سالمی نباشد تونل قطع می‌ماند.' : 'همیشه فقط از ' + LN[st.line] + '، حتی وقتی قطع است یا بسته‌اش تمام شده؛ با روتر جابه‌جا نمی‌شود.')
+          : (st.line === 'auto' ? autoLine() + '؛ با جابه‌جا شدنش تونل هم فوری می‌رود.' : 'تا ' + LN[st.line] + ' سالم است از آن.') + ' مودم دیگر فقط وقتی به کار می‌رود که این‌جا گره سالمی نباشد و خود آن مودم پایدار باشد.');
+    const lineBox = [h('div', { class: 'row' }, seg([['auto', autoLine()], ...lineOpts(), ...(LINES.length > 1 ? [['both', LN.both + ' (تجمیع)']] : [])], st.line, (v) => {
+      st.line = v; bothBox.classList.toggle('hide', v !== 'both'); strictBox.classList.toggle('hide', v === 'both'); helpT(); }), strictBox), lineHelp, bothBox];
+    strictBox.addEventListener('change', helpT); useChain.addEventListener('change', helpT); helpT();
     f.append(
       h('div', { class: 'grid2' },
         isNew ? h('label', { class: 'field' }, h('span', {}, 'شناسه (انگلیسی، بعداً عوض نمی‌شود)'), idIn) : h('div', { class: 'field' }, h('span', {}, 'شناسه و پورت'), h('div', {}, h('span', { class: 'cc' }, t.id), ' ', num(t.port, 'mut'))),
@@ -1910,7 +1946,7 @@ function renderSubs(b) {
       h('span', { class: 'spacer' }), btn('به‌روزرسانی', () => sj('sub', { name: x.name }), 'sm', { disabled: busy || !x.enabled, title: x.enabled ? 'دریافت دوباره همین اشتراک و به‌کارگیری گره‌هایش' : 'اشتراک خاموش است' }),
       btn('ویرایش', () => editSub(x), 'sm'), btn('حذف', async () => { if (await ask('اشتراک ' + x.name + ' حذف شود؟')) subAct('delete', { name: x.name }); }, 'sm danger'))))
     : h('div', { class: 'empty' }, 'اشتراکی نیست')),
-  subJobCard());
+  quotaCard() || '', subJobCard());
 }
 async function subAct(a, body) { if (await act('/sub/' + a, body, 'ذخیره شد')) { refreshSubs(); startJob('sub', { name: body.name }, true); } }   // only this subscription (an added, changed, switched or deleted one)
 function editSub(x) {
@@ -1986,21 +2022,21 @@ let rDrag = null;   // index of the rule being dragged
 function ruleDest(l) {
   return h('select', { class: 'dst', 'aria-label': 'مقصد قانون ' + l.name, onchange: async (e) => {
     const d = e.target.value, live = ['tunnel:', 'line:'].some((k) => l.dest.startsWith(k) && d.startsWith(k))
-      && ((d === 'line:both') === (l.dest === 'line:both') || !l.entries.some((x) => /^(domain|full|geosite|keyword|regexp):/.test(x)));   // the DNS of the names changes too
+      && (l.devices || (d === 'line:both') === (l.dest === 'line:both') || !l.entries.some((x) => /^(domain|full|geosite|keyword|regexp):/.test(x)));   // the DNS of the names changes too
     if (!live && !l.off && !await ask('مقصد «' + l.name + '»: ' + destName(d) + '. ' + RESTART_WARN)) return render();
     await rAct('set_list_dest?name=' + l.name + '&dest=' + encodeURIComponent(d), {}, 'ذخیره شد'); } },
     [...new Set([...destOptions(), l.dest])].map((d) => h('option', { value: d, selected: d === l.dest }, destName(d))));
 }
 function ruleStop(l, i, n) {
   const k = 'r:' + l.name, open = openBox.has(k), ent = open ? l.entries : l.entries.slice(0, 3);
-  const li = h('li', { class: 'stop ' + rKind(l.dest) + (l.off ? ' off' : '') + (open ? ' open' : ''), 'data-q': (l.name + ' ' + l.entries.join(' ')).toLowerCase(),
+  const li = h('li', { class: 'stop ' + rKind(l.dest) + (l.off ? ' off' : '') + (open ? ' open' : ''), 'data-q': [l.name, ...l.entries, ...(l.devices || []).map(macName)].join(' ').toLowerCase(),
     ondragover: (e) => { if (rDrag != null && rDrag !== i) { e.preventDefault(); li.classList.add(i < rDrag ? 'before' : 'after'); } }, ondragleave: () => li.classList.remove('before', 'after'),
     ondrop: (e) => { e.preventDefault(); const from = rDrag; rDrag = null; li.classList.remove('before', 'after'); if (from != null && from !== i) moveList(S.rlists.lists[from], i); } },
     h('span', { class: 'no', draggable: 'true', title: 'برای عوض کردن ترتیب بکشید', ondragstart: (e) => { rDrag = i; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', l.name); }, ondragend: () => { rDrag = null; } }, i + 1),
     h('div', { class: 'what' },
       h('div', { class: 'nm' }, h('button', { type: 'button', class: 'rn', 'aria-expanded': String(open), onclick: () => tgl(k) }, h('b', {}, l.name), h('i', {}, open ? '▴' : '▾')),
-        l.network || l.port ? h('span', { class: 'chip' }, [l.network, l.port].filter(Boolean).join(' ')) : null, l.off ? h('span', { class: 'mut small' }, 'خاموش') : null),
-      h('div', { class: 'ents' }, ent.map((x) => h('span', { class: 'chip' }, h('span', {}, x.replace(/^domain:/, '')))),
+        l.network || l.port ? h('span', { class: 'chip' }, [l.network, l.port].filter(Boolean).join(' ')) : null, l.devices ? h('span', { class: 'chip acc' }, 'فقط ' + l.devices.map(macName).join('، ')) : null, l.off ? h('span', { class: 'mut small' }, 'خاموش') : null),
+      h('div', { class: 'ents' }, l.devices && !l.entries.length ? h('span', { class: 'mut small' }, 'هر چه به این‌جا برسد') : null, ent.map((x) => h('span', { class: 'chip' }, h('span', {}, x.replace(/^domain:/, '')))),
         l.entries.length > ent.length ? h('button', { type: 'button', class: 'lnk', onclick: () => tgl(k) }, (l.entries.length - ent.length) + ' مورد دیگر') : null),
       open ? h('div', { class: 'row' }, btn('ویرایش', () => editList(l), 'sm'), btn('▲ بالاتر', () => moveList(l, i - 1), 'sm', { disabled: !i }), btn('▼ پایین‌تر', () => moveList(l, i + 1), 'sm', { disabled: i === n - 1 }),
         btn('حذف', async () => { if (await ask('قانون «' + l.name + '» حذف شود؟ ' + (l.off ? '' : RESTART_WARN))) await rAct('list_delete?name=' + l.name, {}, 'حذف شد'); }, 'sm danger')) : null),
@@ -2034,9 +2070,9 @@ function renderRouting(b) {
     h('div', { class: 'grid2' },
       h('div', { class: 'card' }, h('h2', {}, 'تونل پیش‌فرض'), h('div', { class: 'mut' }, 'ترافیکی که با هیچ قانونی جور نمی‌شود (سایت‌های خارجی). تعویض فوری است و چیزی قطع نمی‌شود.'),
         h('div', { class: 'row' }, sel, r.running ? chip('nuctun فعال', 'ok') : chip('nuctun خاموش', 'bad'))),
-      h('div', { class: 'card' }, h('h2', {}, 'مودم ترافیک مستقیم'), h('div', { class: 'mut' }, 'سایت‌های ایرانی و قانون‌های «مستقیم» از این مودم می‌روند؛ اگر قطع شود، روتر خودش به دیگری می‌رود.'),
+      h('div', { class: 'card' }, h('h2', {}, 'مودم ترافیک مستقیم'), h('div', { class: 'mut' }, 'سایت‌های ایرانی و قانون‌های «مستقیم» از این مودم می‌روند؛ اگر قطع شود یا وبش کار نکند، روتر در چند ثانیه به دیگری می‌رود و پس از پایدار شدنش برمی‌گردد. انتخاب دستی فوری است.'),
         h('div', { class: 'row' }, seg(routerLines(), prim, async (l) => { if (!await ask('مودم اصلی روتر ' + LN[l] + ' شود؟')) return render(); await rAct('set_modem?line=' + l, {}, 'مودم اصلی: ' + LN[l]); }),
-          (r.modems || []).map((m) => chip((MN[m.id] || m.name) + ' ' + (m.state === 'up' ? (m.ping != null ? m.ping + ' ms' : 'وصل') : stModem(m.state)), m.state === 'up' ? 'ok' : 'bad')))),
+          (r.modems || []).map((m) => chip((MN[m.id] || m.name) + ' ' + (m.state === 'up' && !m.wait && m.ping != null ? m.ping + ' ms' : modemT(m)), modemCls(m))))),
       srvPathCard()),
     routeCard(),
     rulesFlow(lists),
@@ -2048,8 +2084,15 @@ const targets = (s) => [...new Set(s.trim().split(/[\s,،]+/).map((t) => t.repla
 const RT_DEF = 'claude.ai chatgpt.com gemini.google.com google.com youtube.com instagram.com telegram.org x.com github.com digikala.com aparat.com 8.8.8.8';
 let routeCardEl;   // built once: the routing tab re-renders every 10 s and must not wipe the query or its result (it did)
 function routeCard() {
-  if (routeCardEl) return routeCardEl;
+  if (routeCardEl) { routeCardEl.fillDev(); return routeCardEl; }
   const q = h('input', { type: 'text', class: 'ltr', placeholder: 'مثلاً claude.ai digikala.com یا آدرس کامل' });
+  const dev = h('select', { 'aria-label': 'از دید کدام دستگاه' });
+  const fillDev = () => {   // only devices with a rule of their own see another path
+    if (document.activeElement === dev) return;
+    const v = dev.value, ms = knownMacs().filter((m) => devRules(m).length);
+    dev.hidden = !ms.length;
+    dev.replaceChildren(h('option', { value: '' }, 'دستگاه‌های بی قانون ویژه'), ...ms.map((m) => h('option', { value: m, selected: m === v }, macName(m))));
+  };
   const res = h('div', { class: 'ev' });
   const defs = () => { try { return localStorage.getItem('v2p_rtdef') || RT_DEF; } catch (e) { return RT_DEF; } };
   const test = async () => {
@@ -2058,7 +2101,7 @@ function routeCard() {
     q.value = t.join(' ');
     res.replaceChildren(h('div', { class: 'mut' }, 'در حال بررسی ' + t.length + ' مقصد…'));
     try {
-      const j = await api('/router/route_test?q=' + encodeURIComponent(t.join(',')));
+      const j = await api('/router/route_test?q=' + encodeURIComponent(t.join(',')) + (dev.value ? '&dev=' + dev.value : ''));
       res.replaceChildren(...j.results.map((x) => h('div', {}, h('b', { class: 'ltr' }, x.target), x.error ? h('span', { class: 'bad' }, x.error)
         : h('span', {}, 'قانون ', h('b', {}, x.list), ' ← ', destName(x.dest), x.exit && x.exit.startsWith('tunnel ') ? ' (' + ccName(x.exit.slice(7).toLowerCase()) + ')' : ''))));
     } catch (e) { res.replaceChildren(h('div', { class: 'bad' }, e.message)); }
@@ -2072,8 +2115,9 @@ function routeCard() {
   const resetDef = () => { try { localStorage.removeItem('v2p_rtdef'); } catch (e) {} q.value = RT_DEF; toast('فهرست پیش‌فرض برگشت'); };
   routeCardEl = h('div', { class: 'sec card' }, h('h2', {}, 'آزمون مسیر'),
     h('div', { class: 'mut' }, 'هر مقصد با کدام قانون جور می‌شود و از کدام خروجی می‌رود (چیزی از روتر بیرون نمی‌رود). تا ۲۰ مقصد با فاصله یا ویرگول.'),
-    h('div', { class: 'row' }, q, btn('بررسی', test, 'pri'), btn('آزمون پیش‌فرض‌ها', () => { q.value = defs(); test(); }, 'sm'),
+    h('div', { class: 'row' }, q, dev, btn('بررسی', test, 'pri'), btn('آزمون پیش‌فرض‌ها', () => { q.value = defs(); test(); }, 'sm'),
       btn('ذخیره به‌عنوان پیش‌فرض', saveDef, 'sm ghost'), btn('پیش‌فرض اولیه', resetDef, 'sm ghost')), res);
+  routeCardEl.fillDev = fillDev; fillDev();
   return routeCardEl;
 }
 let dnsCardEl;   // built once per DNS setting: the routing tab re-renders every 10 s and must not wipe what is being typed
@@ -2156,14 +2200,17 @@ function editList(l, add) {   // add: {name, entries} of the domain finder: put 
     const ent = h('textarea', { style: 'min-height:180px' }); ent.value = [...new Set([...(l ? l.entries : []), ...(add ? add.entries : [])])].join('\n');
     const net = h('select', {}, [['', 'همه'], ['tcp', 'tcp'], ['udp', 'udp'], ['tcp,udp', 'tcp,udp']].map(([k, t]) => h('option', { value: k, selected: l ? (l.network || '') === k : !k }, t)));
     const port = h('input', { type: 'text', class: 'ltr', value: l && l.port ? l.port : '', placeholder: '443 یا 80,443 یا 1000-2000' });
+    const devs = S.rlists.devices ? knownMacs().map((m) => [m, h('input', { type: 'checkbox', checked: !!(l && (l.devices || []).includes(m)) })]) : null;   // an older router program does not know the field
     f.append(h('div', { class: 'grid2' }, h('label', { class: 'field' }, h('span', {}, 'نام'), name), h('label', { class: 'field' }, h('span', {}, 'مقصد'), dest)),
       h('label', { class: 'field' }, h('span', {}, 'ورودی‌ها، هر خط یکی: domain:example.com ، full:a.b.com ، geosite:ir ، geoip:ir ، 1.2.3.0/24'), ent),
       h('div', { class: 'grid2' }, h('label', { class: 'field' }, h('span', {}, 'شبکه'), net), h('label', { class: 'field' }, h('span', {}, 'پورت'), port)),
+      devs ? h('div', { class: 'field' }, h('span', {}, 'دستگاه‌ها (هیچ‌کدام = همه)'), h('div', { class: 'pick' }, devs.map(([m, c]) => h('label', {}, c, h('span', { class: 'nm' }, macName(m)), /^.[26ae]/.test(m) ? chip('MAC تصادفی') : null, h('span', { class: 'mut small ltr' }, m))))) : null,
+      devs ? h('div', { class: 'mut' }, 'قانون دستگاه بی ورودی یعنی همه سایت‌های خارجی آن. قانون‌های بالاتر زودتر اعمال می‌شوند و قانون تازه آخر فهرست می‌نشیند؛ پس قانون‌های سرویس‌ها (مثل claude) و سایت‌های ایرانی مثل قبل می‌مانند. اگر باید از آن‌ها جلو بزند (مثلاً بستن یک سایت ایرانی برای یک دستگاه)، با ▲ بالاتر ببریدش. دستگاه با MAC شناخته می‌شود و عوض شدن IP اثری ندارد. گوشی با MAC تصادفی: در تنظیم همین وای‌فای «آدرس خصوصی» را ثابت بگذارید؛ اگر عوض شود، گوشی مثل بقیه دستگاه‌ها می‌رود.') : null,
       h('div', { class: 'mut' }, '«' + LN.both + ' (تجمیع)» برای دانلود چنداتصالی (مثل IDM): سایت با IP ایرانی مستقیم و سایت خارجی از تونل تجمیع می‌رود. از حجم همه مودم‌ها می‌خورد؛ سایتی که لینک را به IP قفل کند ممکن است خطا بدهد. دامنه را با domain: یا full: بنویسید، نه geosite:.'),
       h('div', { class: 'mut' }, 'بی نوشتن دامنه: «مستقیم تجمیعی» را در بخش «پورت‌های مستقیم روتر» ببینید (همیشه مستقیم، خارجی هم).'),
       h('div', { class: 'mut' }, l && l.off ? 'این قانون خاموش است: پس از ذخیره هم خاموش می‌ماند و چیزی قطع نمی‌شود.' : RESTART_WARN),
       h('div', { class: 'dlg-foot' }, btn('ذخیره', async () => {
-        const body = { off: !!(l && l.off), name: l ? l.name : name.value.trim(), dest: dest.value, entries: ent.value.split(/\n+/).map((x) => x.trim()).filter(Boolean), network: net.value, port: port.value.trim() };
+        const body = { off: !!(l && l.off), name: l ? l.name : name.value.trim(), dest: dest.value, entries: ent.value.split(/\n+/).map((x) => x.trim()).filter(Boolean), network: net.value, port: port.value.trim(), ...(devs ? { devices: devs.filter(([, c]) => c.checked).map(([m]) => m) } : {}) };
         if (!/^[a-z0-9_]{1,24}$/.test(body.name)) return toast('نام: a-z 0-9 _ تا ۲۴ نویسه', true);
         close(); toast('در حال ذخیره روی روتر…'); await rAct('list_save', body, 'ذخیره شد');
       }, 'pri'), btn('انصراف', close, 'ghost')));
@@ -2455,7 +2502,7 @@ function connBody() {
       h('td', {}, chip(connOut(r), exitCls(r.out))), ...vols(r), h('td', {}, st(r)))
     : h('tr', {}, h('td', { class: f.g === 'dev' ? '' : 'ltr dest' }, f.g === 'dev' ? h('a', { href: '#', title: r.key, onclick: (e) => { e.preventDefault(); S.pf.g = 'conn'; pick('dev', r.key)(); } }, devLabel(r.key))
       : h('a', { href: '#', onclick: (e) => { e.preventDefault(); S.pf.g = 'conn'; S.pf.q = r.key; render(); } }, r.key), ownTag(r.key)),
-      h('td', { class: 'wrap' }, outChips(r.outs)), h('td', {}, num(r.cnt)), h('td', {}, num(r.n)), ...vols(r));
+      h('td', { class: 'wrap' }, outChips(r.outs), f.g === 'dev' ? devRuleChips((S.macs || {})[r.key]) : null), h('td', {}, num(r.cnt)), h('td', {}, num(r.n)), ...vols(r));
   const tot = rows.reduce((a, r) => ({ d: a.d + r.down, u: a.u + r.up }), { d: 0, u: 0 });
   const [page, more] = pageRows('live ' + f.g, rows.slice(0, 300), drawConns);
   return [
@@ -2502,7 +2549,7 @@ function pathsCard() {
 const SHARED = /(^|\.)(googleapis\.com|gstatic\.com|google\.com|googleusercontent\.com|cloudfront\.net|amazonaws\.com|on\.aws|azureedge\.net|azurefd\.net|windows\.net|azure\.com|microsoft\.com|apple\.com|icloud\.com|akamaized\.net|akamaihd\.net|akamaiedge\.net|fastly\.net|cloudflare\.com|workers\.dev|pages\.dev|vercel\.app|netlify\.app|github\.io|jsdelivr\.net|unpkg\.com)$/;
 const HELPERS = /(^|\.)(google-analytics\.com|googletagmanager\.com|doubleclick\.net|googlesyndication\.com|googleadservices\.com|facebook\.net|hotjar\.com|clarity\.ms|sentry\.io|segment\.(io|com)|stripe\.com|hcaptcha\.com|recaptcha\.net|vercel-insights\.com|vercel-scripts\.com|typekit\.net|fontawesome\.com)$/;
 function ruleOf(host) {   // the first rule whose own domain or IP entries hold this name (geosite and ranges are not looked into)
-  return ((S.rlists || {}).lists || []).find((l) => !l.off && !l.port && l.entries.some((e) => {
+  return ((S.rlists || {}).lists || []).find((l) => !l.off && !l.port && !l.devices && l.entries.some((e) => {
     const [, k, v] = /^(domain|full):(.+)$/.exec(e) || [null, '', e]; return v === host || (k === 'domain' && host.endsWith('.' + v)); }));
 }
 function findGroups(hosts, site) {   // one line per rule entry, with the lines that belong to the site or program ticked
@@ -2594,7 +2641,7 @@ function pathsHist() {
   };
   const dur = (s) => s < 60 ? s + ' ث' : s < 3600 ? Math.round(s / 60) + ' د' : (s / 3600).toFixed(1) + ' س';
   const body = q.g === 'dev' ? tbl(['دستگاه', 'اتصال', '↓', '↑'], H.devs.filter((d) => has(d.ip, hn(d.ip))),
-      (d) => h('tr', {}, h('td', {}, devA(d.ip)), h('td', {}, num(d.n)), ...vols(d)))
+      (d) => h('tr', {}, h('td', {}, devA(d.ip), ' ', devRuleChips((H.macs || {})[d.ip])), h('td', {}, num(d.n)), ...vols(d)))
     : q.g === 'out' ? tbl(['خروجی', 'اتصال', '↓', '↑'], H.outs, (o) => h('tr', {}, h('td', {}, chip(connOut(o), exitCls(o.out))), h('td', {}, num(o.n)), ...vols(o)))
       : q.g === 'rows' ? tbl(['پایان', 'مدت', 'دستگاه', 'مقصد', 'خروجی', '↓', '↑'], H.rows.filter((r) => has(r.host, r.dst, r.src, hn(r.src, r.mac), r.host ? '' : ownOf(r.dst))).reverse(),
         (r) => h('tr', {}, h('td', { class: 'mut' }, num(new Date(r.t * 1000).toLocaleTimeString(FA, { hour: '2-digit', minute: '2-digit' }))), h('td', { class: 'mut' }, r.dur ? num(dur(r.dur)) : '—'),
@@ -2633,7 +2680,7 @@ function editDevNames() {   // names of the LAN devices, by MAC when the router'
       .map((r) => ({ ...r, inp: h('input', { type: 'text', value: (r.mac && N[r.mac]) || (r.ip && N[r.ip]) || '', placeholder: (r.mac && (S.devAuto || {})[r.mac]) || 'بی‌نام', maxlength: 40 }) }));
     f.append(h('div', { class: 'mut' }, 'روتر نام دستگاه‌ها را نمی‌داند، پس نام‌ها را این‌جا بنویسید. نام با MAC ذخیره می‌شود اگر روتر آن را می‌شناسد، تا با عوض شدن IP از دست نرود. دستگاه نام‌داری که اکنون روشن نیست هم در فهرست هست؛ نامش را پاک کنید تا حذف شود. نام کم‌رنگ نامی است که خود دستگاه اعلام می‌کند (ویندوز، گوشی) و تا نامی ننویسید همان نشان داده می‌شود.'),
       h('div', { class: 'tblwrap mid' }, h('table', { class: 'tbl' }, h('tr', {}, h('th', {}, 'IP'), h('th', {}, 'MAC'), h('th', {}, 'نام')),
-        rows.length ? rows.map((r) => h('tr', {}, h('td', { class: r.ip ? 'ltr' : 'mut' }, r.ip || 'اکنون دیده نمی‌شود'), h('td', { class: 'ltr mut' }, r.mac || '—'), h('td', {}, r.inp)))
+        rows.length ? rows.map((r) => h('tr', {}, h('td', { class: r.ip ? 'ltr' : 'mut' }, r.ip || 'اکنون دیده نمی‌شود'), h('td', { class: 'ltr mut' }, r.mac || '—'), h('td', { class: 'wrap' }, r.inp, h('div', {}, devRuleChips(r.mac)))))
           : h('tr', {}, h('td', { colspan: 3, class: 'mut' }, 'هنوز دستگاهی دیده نشده.')))),
       h('div', { class: 'row' }, h('span', { class: 'spacer' }), btn('انصراف', close, 'ghost'), btn('ذخیره', async () => {
         const names = { ...N };
@@ -2745,7 +2792,7 @@ function renderLines(b) {
   const cards = ls.map((l, i) => {
     const c = N.nics.find((x) => x.dev === l.dev), r = (N.ifaces || []).find((x) => x.iface === l.iface), m = ((S.router && S.router.modems) || []).find((x) => x.id === l.iface);
     return h('div', { class: 'card' },
-      h('h2', {}, l.name, h('span', { class: 'spacer' }), !l.enabled ? chip('خاموش') : !c ? chip('کارت شبکه نیست', 'bad') : !c.up ? chip('کابل قطع است', 'bad') : m ? chip(stModem(m.state), m.state === 'up' ? 'ok' : 'bad') : chip('روشن', 'ok')),
+      h('h2', {}, l.name, h('span', { class: 'spacer' }), !l.enabled ? chip('خاموش') : !c ? chip('کارت شبکه نیست', 'bad') : !c.up ? chip('کابل قطع است', 'bad') : m ? chip(modemT(m), modemCls(m)) : chip('روشن', 'ok')),
       h('div', { class: 'kv' },
         'اولویت', h('span', {}, String(i + 1)), 'شناسه', h('span', { class: 'ltr' }, l.id),
         'کارت شبکه سرور', h('span', { class: 'ltr' }, l.dev + (c && c.addr ? ' · ' + c.addr : '')),
@@ -2767,7 +2814,7 @@ function renderLines(b) {
       N.router_pending ? pendCard('رابط روتر عوض شد', 'اگر تا حدود ۹۰ ثانیه تأیید نکنید، تنظیم قبلی روتر خودش برمی‌گردد.', async () => { await pAct('iface_confirm', {}, 'نگه داشته شد'); await refreshLines(); }) : null),
     h('div', { class: 'row' }, btn('افزودن مودم', () => lineDlg(null), 'pri', { disabled: wait || ls.length >= N.max }),
       h('span', { class: 'mut small' }, 'تا ' + N.max + ' مودم. ترتیب یعنی اولویت: وقتی مودم اصلی قطع شود، نخستین مودم سالم فهرست جایش را می‌گیرد.')),
-    h('div', { class: 'grid2' }, cards),
+    h('div', { class: 'grid2' }, cards), ...[foCard(), lhCard()].filter(Boolean),
     h('div', { class: 'grid2 mt2' },
       h('div', { class: 'card' }, h('h2', {}, 'شبکه سرور تونل'),
         h('div', { class: 'kv' }, 'آدرس پنل و تونل‌ها', h('span', { class: 'ltr' }, N.lan.ip + ' · ' + N.lan.dev)),
@@ -2781,9 +2828,67 @@ function renderLines(b) {
             ls.some((l) => l.iface === x.iface) ? null : btn('حذف', async () => { if (await ask('رابط ' + x.iface + ' از روتر حذف شود؟')) { await pAct('iface_delete?iface=' + x.iface, {}, 'حذف شد؛ اگر همه چیز کار می‌کند تأیید کنید'); await refreshLines(); } }, 'sm danger', dis)])),
         h('div', { class: 'row' }, btn('رابط تازه', () => ifaceDlg(null), 'sm', { disabled: wait || !N.router_free.length }), N.router_free.length ? null : h('span', { class: 'mut small' }, 'روتر کارت شبکه آزاد ندارد.'))])));
 }
+// switching between the modems (wanfailover on the router): its numbers with their limits come from the router
+const FO_T = [['check', 'فاصله دو پینگ مودم فعال (ثانیه)', 'مودم خراب حدود ۳ ثانیه پس از پینگ گم‌شده کنار می‌رود'], ['web', 'فاصله دو آزمون وب (ثانیه، ۰ = خاموش)', 'بسته تمام‌شده را می‌یابد: پینگ هست ولی صفحه نمی‌آید'],
+  ['stable', 'آرامش لازم پیش از برگشت (ثانیه)', 'مودم اصلی باید این مدت بی قطعی باشد'], ['stable_max', 'بیشترین آرامش لازم (ثانیه)', 'هر برگشت ناموفق زمان بالا را دو برابر می‌کند، تا این سقف؛ دو ساعت آرامش آن را عادی می‌کند'],
+  ['loss', 'پینگ گم‌شده مجاز در این مدت (٪)', '']];
+async function refreshFo() { if (noRouter()) return; try { S.fo = await api('/rpanel/failover', undefined, { key: 'fo' }); } catch (e) { S.fo = null; } rerender(['lines']); }
+function foCard() {
+  const F = S.fo; if (!F || !F.cfg || LINES.length < 2) return null;
+  const nm = (l) => LN[l.id] || l.id, act = F.lines.find((l) => l.id === F.active), first = F.lines.find((l) => l.id === F.primary);
+  const why = !F.running ? 'سرویس wanfailover روی روتر خاموش است' : !act ? 'هیچ مودمی کار نمی‌کند' : act === first ? 'روتر روی مودم اصلی، ' + nm(act) + '، است.'
+    : 'روتر روی ' + nm(act) + ' است: ' + (first.state !== 'up' ? nm(first) + ' ' + ({ down: 'قطع است', noext: 'اینترنت خارجی ندارد', noweb: 'وب باز نمی‌کند، شاید بسته‌اش تمام شده' })[first.state]
+      : first.wait ? 'منتظر پایدار شدن ' + nm(first) + '، ' + leftT(first.wait) + ' مانده' : 'در حال برگشت به ' + nm(first)) + '.';
+  return h('div', { class: 'card mt2' }, h('h2', {}, 'جابه‌جایی خودکار مودم‌ها', h('span', { class: 'spacer' }), btn('زمان‌ها', foDlg, 'sm')), h('div', {}, why),
+    h('div', { class: 'mut small' }, 'آرامش لازم پیش از برگشت: ' + leftT(F.cfg.stable.v) + (first && first.hold > F.cfg.stable.v ? '، اکنون ' + leftT(first.hold) + ' چون برگشت قبلی دوام نیاورد' : '') +
+      ' · آزمون وب ' + (F.cfg.web.v ? 'هر ' + leftT(F.cfg.web.v) : 'خاموش') + ' · تونل‌های «' + autoLine() + '»' + (S.status && S.status.follow ? ' همان لحظه با روتر می‌روند' : ' به مودم ثابت بسته‌اند (صفحه تنظیمات)')));
+}
+function foDlg() {
+  const C = S.fo.cfg;
+  dialog('زمان‌های جابه‌جایی مودم', (f, close) => {
+    const I = FO_T.map(([k, t, why]) => [k, h('input', { type: 'number', class: 'ltr', min: C[k].min, max: C[k].max, value: C[k].v }), t, why]);
+    f.append(h('div', { class: 'grid2' }, I.map(([k, el, t, why]) => h('label', { class: 'field' }, h('span', {}, t), el, h('small', { class: 'mut' }, C[k].min + ' تا ' + C[k].max + '، پیش‌فرض ' + C[k].def + (why ? ' · ' + why : ''))))),
+      h('div', { class: 'dlg-foot' }, btn('ذخیره', async () => {
+        const j = await pAct('failover?' + new URLSearchParams(I.map(([k, el]) => [k, el.value])), {}, 'ذخیره شد');
+        if (j) { S.fo = j; close(); render(); }
+      }, 'pri'), btn('پیش‌فرض‌ها', () => I.forEach(([k, el]) => { el.value = C[k].def; }), 'ghost'), btn('انصراف', close, 'ghost')));
+  });
+}
+// history of the modems and the default tunnel (v2ray-api GET /linehist): kept as one element, redrawn only with new data or another choice
+const LH_DAYS = [[1, '۱ روز', 900, 96], [7, '۷ روز', 7200, 84], [30, '۳۰ روز', 21600, 120]];
+const LH_KIND = { down: ['قطع', 'bad'], noext: ['بی اینترنت خارجی', 'warn'], noweb: ['وب باز نمی‌شد', 'warn'] };
+const LHV = { days: 1, line: '', all: false, data: null, el: null };
+const durS = (s) => s < 5400 ? leftT(Math.max(1, s)) : s < 86400 ? Math.floor(s / 3600) + ' ساعت و ' + Math.floor(s % 3600 / 60) + ' دقیقه' : fmtDurFa(s);
+async function refreshLh() {
+  if (noRouter()) return;
+  const days = LHV.days, j = await api('/linehist?days=' + days, undefined, { key: 'linehist' });   // an older v2ray-api: 404, no card
+  LHV.data = j; LHV.el = null; rerender(['lines']);
+}
+function lhCard() {
+  const D = LHV.data; if (!D || noRouter()) return null;
+  if (LHV.el) return LHV.el;
+  const keys = [...LINES, 'tun'].filter((k) => D.lines[k]), nm = (k) => k === 'tun' ? 'تونل پیش‌فرض' : LN[k];
+  if (!keys.includes(LHV.line)) LHV.line = keys[0];
+  const again = () => { LHV.el = null; rerender(['lines']); }, L = D.lines[LHV.line], last = LHV.all ? L.last : L.last.slice(0, 8);
+  const pct = (x) => x.known ? Math.floor(1000 * x.up / x.known) / 10 : null, span = D.days * 86400;
+  return LHV.el = h('div', { class: 'card mt2', id: 'linehist' },
+    h('h2', {}, 'تاریخچه مودم‌ها و تونل', h('span', { class: 'spacer' }), seg(LH_DAYS, D.days, (d) => { LHV.days = d; LHV.all = false; refreshLh().catch((e) => { if (!e.aborted) toast(e.message, true); }); })),
+    h('div', { class: 'tblwrap' }, h('table', { class: 'tbl' }, h('tr', {}, ['', 'کار کرده', 'تعداد قطعی', 'طولانی‌ترین', 'داده موجود'].map((t) => h('th', {}, t))),
+      keys.map((k) => { const x = D.lines[k]; return h('tr', {}, h('td', {}, h('b', {}, nm(k))), h('td', {}, pctNum(pct(x))), h('td', {}, x.known ? num(String(x.n), x.n ? 'warn' : 'ok') : '—'),
+        h('td', {}, x.n ? durS(x.longest) : '—'), h('td', { class: 'mut' }, num(Math.min(100, Math.round(100 * x.known / span)) + '%'))); }))),
+    h('div', { class: 'hc-bar mt2' }, seg(keys.map((k) => [k, nm(k)]), LHV.line, (k) => { LHV.line = k; LHV.all = false; again(); })),
+    buildHistChart(L.rows.map(([t, n, up, ms, max, lost]) => ({ t, n, up, ms, max, lost })), LH_DAYS.find((x) => x[0] === D.days), true),
+    h('h3', { class: 'mt2' }, 'آخرین قطعی‌های ' + nm(LHV.line)),
+    h('div', { class: 'ev' }, last.length ? last.map(([t, e, kind, going]) => h('div', {}, h('time', {}, fmtT(t)), chip(...LH_KIND[kind]), h('span', {}, going ? 'هنوز ادامه دارد، تا اکنون ' + durS(D.now - t) : durS(e - t))))
+      : h('div', { class: 'mut' }, L.known ? 'در این بازه قطعی ثبت نشده است.' : 'هنوز داده‌ای نیست.')),
+    L.last.length > last.length ? h('div', { class: 'row' }, btn('همه (' + L.last.length + ')', () => { LHV.all = true; again(); }, 'sm ghost')) : null,
+    h('div', { class: 'mut small mt2' }, 'سهم کار کرده فقط از زمانی حساب می‌شود که داده هست؛ «بی‌داده» یعنی سرور تونل یا روتر خاموش بوده یا به هم نرسیده‌اند، نه اینکه مودم قطع بوده.'));
+}
 const rlIn = { address: h('input', { type: 'text', class: 'ltr', placeholder: '192.168.1.1', autocomplete: 'off' }), token: h('input', { type: 'text', class: 'ltr', placeholder: 'TOKEN', autocomplete: 'off', spellcheck: 'false' }) };   // kept over redraws
+let routerSha = '';   // of router.tgz: the router gets the archive over plain HTTP and compares
 function routerLinkCard() {   // connect an OpenWrt router: its installer comes from this server (router.tgz), its TOKEN goes in here
-  const cmd = 'wget -qO- ' + location.origin + '/app/router.tgz | tar xz -C /tmp && sh /tmp/nucpanel-inst/install-nucpanel.sh';
+  if (!routerSha) fetch('/app/router.sha256').then((r) => r.ok ? r.text() : '').then((t) => { if (t) { routerSha = t.trim(); render(); } }).catch(() => {});
+  const cmd = 'cd /tmp && wget -qO router.tgz http://' + location.host + '/app/router.tgz && echo "' + routerSha + '  router.tgz" | sha256sum -c && tar xzf router.tgz && sh nucpanel-inst/install-nucpanel.sh';
   return h('div', { class: 'card' }, h('h2', {}, 'اتصال روتر OpenWrt'),
     h('div', { class: 'mut' }, 'اختیاری. با روتر، همه دستگاه‌های خانه خودکار از تونل می‌روند، سایت‌های ایرانی مستقیم می‌مانند و قطع شدن مودم جبران می‌شود. OpenWrt 25.12 یا تازه‌تر لازم است.'),
     h('div', { class: 'field' }, h('span', {}, '۱. این دستور را با کاربر root روی روتر اجرا کنید:'), h('pre', { class: 'ltr cmd' }, cmd)),
@@ -2857,12 +2962,83 @@ function ifaceDlg(x) {   // interface of a modem on the router (nucpanel-iface):
 
 // ---------- settings: preferred line (the full update and its log are on the subscriptions tab) ----------
 function renderSettings(b) {
-  const pre = S.status ? S.status.prefer : null;
+  const pre = S.status ? S.status.follow ? 'router' : S.status.prefer : null;
   b.replaceChildren(h('div', { class: 'grid2' },
     h('div', { class: 'card' }, h('h2', {}, 'مودم ترجیحی تونل‌ها'),
-      h('div', { class: 'mut' }, 'برای تونل‌هایی که مودمشان «مودم ترجیحی» است. مودم دیگر پشتیبان می‌ماند.'),
-      h('div', { class: 'row' }, seg(lineOpts(), pre, (l) => setPrefer(l))))),   // theme: the side bar (phone: «بیشتر»)
-  hideCard(), ...(vis('core') ? [coreCard()] : []), backupCard(), passCard());
+      h('div', { class: 'mut' }, 'برای تونل‌هایی که به مودم خاصی بسته نشده‌اند. «همراه روتر» یعنی هر وقت روتر، خودکار یا دستی، مودم عوض کند این تونل‌ها هم همان لحظه می‌روند. مودمی که قطع است، وب ندارد یا هنوز پایدار نشده در هیچ حالتی به کار نمی‌رود، جز برای تونلی که فقط به همان بسته شده است.'),
+      h('div', { class: 'row' }, seg([...(noRouter() ? [] : [['router', 'همراه مودم فعال روتر']]), ...lineOpts()], pre, (l) => setPrefer(l))),
+      pre === 'router' && S.status.modems ? h('div', { class: 'mut small' }, S.status.modems.router ? 'اکنون: ' + LN[S.status.prefer] : 'روتر پاسخ نمی‌دهد؛ تا برگشتش تونل‌ها خودشان مودم سالم را پیدا می‌کنند. اکنون: ' + LN[S.status.prefer]) : null)),   // theme: the side bar (phone: «بیشتر»)
+  hideCard(), ...(vis('core') ? [coreCard()] : []), ...[notifyCard(), backupCard(), reportCard(), certCard(), passCard()].filter(Boolean));
+}
+function certCard() {   // the private CA of this server: installed once per device, the browser stops warning
+  const v = S.ver || {};
+  return !v.ca ? null : h('div', { class: 'sec card' }, h('h2', {}, 'گواهی امن پنل', h('span', { class: 'spacer' }), chip(location.protocol === 'https:' ? 'HTTPS' : 'بدون رمزنگاری', location.protocol === 'https:' ? 'ok' : 'warn')),
+    location.protocol === 'https:' ? null : h('div', { class: 'row' }, h('a', { class: 'btn', href: 'https://' + location.host + '/app/' }, 'باز کردن نشانی امن پنل')),
+    h('div', { class: 'mut' }, 'این گواهی را یک بار روی هر رایانه و گوشی نصب کنید تا مرورگر دیگر هشدار ندهد. فقط برای نشانی‌های شبکه خانگی اعتبار دارد. اثر انگشت فایل باید همین خط باشد که نصب‌کننده سرور هم در پایان نشان داده است.'),
+    h('pre', { class: 'ltr cmd' }, 'SHA-256 ' + v.ca),
+    h('ul', { class: 'mut' }, [['ویندوز', 'فایل را باز کنید، Install Certificate، Current User، و مخزن Trusted Root Certification Authorities.'],
+      ['اندروید', 'تنظیمات، امنیت، رمزگذاری و اطلاعات کاربری، نصب گواهی، گواهی CA.'],
+      ['آیفون', 'فایل را با Safari بگیرید، نمایه را در تنظیمات نصب کنید، سپس در General، About، Certificate Trust Settings آن را روشن کنید.']].map(([t, x]) => h('li', {}, h('b', {}, t), ': ' + x))),
+    h('div', { class: 'row' }, h('a', { class: 'btn pri', href: '/app/ca.crt', download: 'polrah-ca.crt' }, 'دریافت گواهی')));
+}
+// ---------- alerts on the phone (v2ray-api /notify): bots, kinds, limits ----------
+const BOT_T = { bale: ['بله', 'ربات را در بله با @botfather بسازید. مستقیم از خط مودم می‌رود، پس با تونل خراب هم می‌رسد.'],
+  telegram: ['تلگرام', 'ربات را در تلگرام با @BotFather بسازید. از راه تونل‌های سالم می‌رود؛ اگر هیچ تونلی کار نکند پیام پس از برگشت آن می‌رسد.'] };
+const NKIND = { modem: 'قطع و وصل مودم، اینترنت خارجی و وب (بسته تمام‌شده)', tunnel: 'تونل‌هایی که روتر به کار می‌برد', router: 'در دسترس نبودن روتر', ks: 'بسته‌هایی که kill switch گرفت', quota: 'بسته رو به پایان', usage: 'مصرف غیرعادی دستگاه' };
+async function refreshNotify() { try { S.nt = await api('/notify', undefined, { key: 'notify' }); } catch (e) { return; } rerender(['settings']); }
+async function refreshQuota() { try { S.quota = await api('/quota', undefined, { key: 'quota' }); } catch (e) { return; } rerender(['subs']); }
+async function ntSave(b, msg) { const j = await act('/notify', b, msg || 'ذخیره شد'); if (j) S.nt = j; render(); return j; }
+const flip = (list, k, on) => on ? list.filter((x) => x !== k) : [...new Set([...list, k])];   // the lists hold what is switched off
+function notifyCard() {
+  const n = S.nt; if (!n) return null;
+  const bots = Object.entries(BOT_T).map(([k, [name]]) => { const b = n.bots[k]; return h('div', { class: 'row' }, h('b', {}, name), chip(b.on ? 'روشن' : 'خاموش', b.on ? b.err ? 'warn' : 'ok' : ''),
+    b.on && b.wait ? h('span', { class: 'mut small' }, b.wait + ' خبر در صف') : null, b.on && b.err ? h('span', { class: 'bad small' }, b.err) : null, h('span', { class: 'spacer' }),
+    b.token && b.chat ? btn('پیام آزمایشی', () => act('/notify/test', { bot: k }, 'پیام آزمایشی فرستاده شد'), 'sm') : null, btn('تنظیم', () => botDlg(k), 'sm')); });
+  return h('div', { class: 'sec card' }, h('h2', {}, 'هشدار روی گوشی'),
+    h('div', { class: 'mut' }, 'خبر قطعی‌ها با ربات بله یا تلگرام، از خود این سرور؛ رایانه لازم نیست روشن باشد. خبری که هنگام قطعی نرسد پس از وصل شدن با زمان شروع و مدت می‌آید.'), bots,
+    !n.set ? null : [h('div', { class: 'sws my2' }, Object.entries(NKIND).map(([k, t]) => h('label', { class: 'chk' }, h('input', { type: 'checkbox', class: 'sw', role: 'switch', checked: !n.off.includes(k), onchange: (e) => ntSave({ off: flip(n.off, k, e.target.checked) }) }), t))),
+      h('div', { class: 'row' }, h('span', { class: 'mut' }, 'قطعی پس از ' + n.hold + ' دقیقه خبر داده می‌شود · ' + (n.quiet.length ? 'سکوت از ' + n.quiet.join(' تا ') : 'بی ساعت سکوت') + ' · بسته: کمتر از ' + n.low_gb + ' گیگ یا ' + n.low_days + ' روز · مصرف: بیش از ' + n.use_times + ' برابر معمول و ' + n.use_gb + ' گیگ'),
+        h('span', { class: 'spacer' }), btn('زمان و حدها', limitDlg, 'sm'))]);
+}
+const secretInp = (has) => h('input', { type: 'password', class: 'ltr', autocomplete: 'off', maxlength: '128', placeholder: has ? 'ذخیره شده؛ برای عوض کردن بنویسید' : '' });
+const fldOf = (lab, el) => h('label', { class: 'field' }, h('span', {}, lab), el);
+function botDlg(k) {
+  const b = S.nt.bots[k], [name, how] = BOT_T[k];
+  dialog('ربات ' + name, (f, close) => {
+    const tok = secretInp(b.token), chat = h('input', { type: 'text', class: 'ltr', value: b.chat }), on = h('input', { type: 'checkbox', class: 'sw', role: 'switch', checked: b.on || !b.token }), found = h('div', { class: 'row' });
+    const save = (x) => ntSave({ bots: { [k]: { token: tok.value.trim(), chat: chat.value.trim(), ...x } } });
+    const find = async () => {
+      if (tok.value.trim() && !await save({ on: false })) return;
+      const j = await act('/notify/chats', { bot: k }); if (!j) return;
+      found.replaceChildren(...(j.chats.length ? j.chats.map((c) => btn((c.name || 'گفتگو') + ' · ' + c.id, () => { chat.value = c.id; }, 'sm')) : [h('span', { class: 'warn' }, 'پیامی نبود: اول در گوشی به ربات یک پیام بدهید، بعد دوباره بزنید.')]));
+    };
+    f.append(h('div', { class: 'mut' }, how), fldOf('توکن ربات (فقط روی همین سرور می‌ماند)', tok), fldOf('شناسه چت (فقط به همین گفتگو فرستاده می‌شود)', chat),
+      h('div', { class: 'row' }, btn('پیدا کردن شناسه', find, 'sm'), h('span', { class: 'mut small' }, 'پیش از آن در گوشی به ربات یک پیام بدهید.')), found,
+      h('label', { class: 'chk' }, on, 'فرستادن هشدار با این ربات'),
+      h('div', { class: 'dlg-foot' }, btn('ذخیره', async () => { if (await save({ on: on.checked })) close(); }, 'pri'),
+        b.token ? btn('پاک کردن توکن', async () => { if (await ask('توکن ربات ' + name + ' حذف شود؟') && await save({ token: null, on: false })) close(); }, 'danger') : null, btn('انصراف', close, 'ghost')));
+  });
+}
+function limitDlg() {
+  const n = S.nt;
+  dialog('زمان و حد هشدارها', (f, close) => {
+    const F = [['hold', 'خبر قطعی پس از چند دقیقه', 1, 60], ['max', 'بیشترین پیام در ساعت', 1, 60], ['low_gb', 'حجم بسته کمتر از (گیگ)', 0, 1000], ['low_days', 'روز مانده بسته تا', 0, 60], ['use_times', 'مصرف دستگاه، چند برابر روز معمول', 1.5, 100], ['use_gb', 'و دست‌کم (گیگ در روز)', 0.1, 1000]]
+      .map(([k, t, min, max]) => [k, h('input', { type: 'number', class: 'ltr', step: 'any', min, max, value: n[k] }), t]);
+    const q = [0, 1].map((i) => h('input', { type: 'text', class: 'ltr', maxlength: '5', placeholder: ['23:00', '07:00'][i], value: n.quiet[i] || '' }));
+    f.append(h('div', { class: 'grid2' }, F.map(([, el, t]) => fldOf(t, el)), fldOf('سکوت از ساعت (خالی: بی سکوت)', q[0]), fldOf('تا ساعت', q[1])),
+      h('div', { class: 'mut' }, 'خبرهای ساعت سکوت و بیش از حد ساعت گم نمی‌شوند و بعد در یک پیام می‌آیند. روز معمول هر دستگاه میانگین ۱۴ روز گذشته خودش است و دست‌کم ۳ روز داده می‌خواهد.'),
+      h('div', { class: 'dlg-foot' }, btn('ذخیره', async () => { const v = q.map((x) => x.value.trim()); if (await ntSave({ ...Object.fromEntries(F.map(([k, el]) => [k, +el.value])), quiet: v[0] || v[1] ? v : [] })) close(); }, 'pri'), btn('انصراف', close, 'ghost')));
+  });
+}
+function quotaCard() {   // subscriptions page: remaining volume, expiry and forecast of every package; read only while the alerts are set up
+  const q = S.quota; if (!q || !q.rows.length) return null;
+  const days = (r) => r.days == null ? h('span', { class: 'mut' }, '—') : h('span', { class: r.days <= 3 ? 'warn' : '' }, r.days ? 'حدود ' + r.days + ' روز دیگر' : 'امروز');
+  return h('div', { class: 'sec card' }, h('h2', {}, 'پایان بسته‌ها'), q.err ? h('div', { class: 'bad' }, q.err) : null,
+    h('div', { class: 'tblwrap' }, h('table', { class: 'tbl' }, h('tr', {}, ['بسته', 'مانده', 'پایان اعتبار', 'با این روند تمام می‌شود', 'هشدار'].map((x) => h('th', {}, x))),
+      q.rows.map((r) => h('tr', {}, h('td', {}, r.name), h('td', {}, r.mb == null ? '—' : num((r.mb / 1024).toFixed(1) + ' GB')),
+        h('td', {}, r.expire ? [num(r.expire), r.exp_days == null ? '' : h('span', { class: 'mut small' }, ' (' + (r.exp_days < 0 ? 'تمام شده' : r.exp_days + ' روز') + ')')] : '—'), h('td', {}, days(r)),
+        h('td', {}, h('input', { type: 'checkbox', class: 'sw', role: 'switch', 'aria-label': 'هشدار ' + r.name, checked: r.alert, onchange: async (e) => { if (await ntSave({ skip: flip(q.rows.filter((x) => !x.alert).map((x) => x.key), r.key, e.target.checked) })) refreshQuota(); } })))))),
+    h('div', { class: 'mut small mt2' }, 'روند از مصرف ۷ روز گذشته حساب می‌شود و دست‌کم ۲ روز داده می‌خواهد؛ خرید بسته تازه مصرف به شمار نمی‌آید.'));
 }
 function hideCard() {
   const row = ([k, tx]) => h('label', { class: 'chk' }, h('input', { type: 'checkbox', class: 'sw', role: 'switch', checked: vis(k), onchange: async (e) => {
@@ -2879,12 +3055,18 @@ function hideCard() {
 const BK_SEC = { subs: 'اشتراک‌ها', manual: 'گره‌های دستی', tunnels: 'تونل‌ها', ports: 'درگاه تونل‌ها', listeners: 'ورود socks تونل‌ها',
   prefer: 'مودم ترجیحی', hide: 'بخش‌های پنهان پنل', srvtests: 'آزمون‌های سرور', lists: 'قانون‌های مسیریابی روتر', router: 'روتر' };
 const BK_KEY = { order: 'ترتیب قانون‌ها', dns: 'DNS', tunnel: 'تونل پیش‌فرض', prefer: 'مودم ترجیحی' };
+function reportCard() {
+  return h('div', { class: 'sec card', id: 'report' }, h('h2', {}, 'گزارش عیب‌یابی'),
+    h('div', { class: 'mut' }, 'یک فایل برای وقتی که از کسی کمک می‌خواهید: وضعیت سرویس‌ها، مودم‌ها و تونل‌ها، قطعی‌های ۳۰ روز، رویدادها و شمار خطاها. ' +
+      'توکن، رمز، نشانی اشتراک و گره، IP خروجی، نام گره‌ها و دستگاه‌ها در آن نیست و نام‌ها عوض شده‌اند (modem1، tunnel2). ساختنش چند ثانیه طول می‌کشد.'),
+    h('div', { class: 'row' }, h('a', { class: 'btn pri', href: '/report', download: '' }, 'دریافت گزارش')));
+}
 function backupCard() {
   const file = h('input', { type: 'file', accept: '.json,application/json', hidden: true,
     onchange: (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) restoreFile(f); } });
   return h('div', { class: 'sec card' }, h('h2', {}, 'پشتیبان و بازگردانی تنظیمات'),
     h('div', { class: 'mut' }, 'اشتراک‌ها، گره‌های دستی، تونل‌ها (با درگاه و ورود socks)، مودم ترجیحی، بخش‌های پنهان پنل، آزمون‌های سرور، و قانون‌ها، DNS و تونل پیش‌فرض روتر در یک فایل JSON. ' +
-      'فایل رمزگذاری نشده و نشانی اشتراک‌ها و لینک کامل گره‌ها را دارد: جای امنی نگهش دارید.'),
+      'فایل رمزگذاری نشده و نشانی اشتراک‌ها و لینک کامل گره‌ها را دارد: جای امنی نگهش دارید. تنظیم و توکن هشدار گوشی در آن نیست.'),
     h('div', { class: 'row' }, h('a', { class: 'btn pri', href: '/backup', download: '' }, 'دریافت فایل پشتیبان'), btn('بازگردانی از فایل…', () => file.click()), file));
 }
 async function restoreFile(file) {
@@ -2982,8 +3164,9 @@ function passCard(cur) {   // cur: the password of this login (wizard)
     h('div', { class: 'mut' }, 'کاربر admin. پس از تغییر، این مرورگر وارد می‌ماند و همه نشست‌های دیگر بیرون می‌روند.'), f));
 }
 async function setPrefer(l) {
-  if (!await ask('مودم ترجیحی ' + LN[l] + ' شود؟ تونل‌ها همان لحظه جابه‌جا می‌شوند.')) return render();
-  if (await act('/prefer?line=' + l, {}, 'مودم ترجیحی: ' + LN[l])) { refreshStatus(); setTimeout(refreshTunnels, 1500); }
+  const t = l === 'router' ? 'همراه مودم فعال روتر' : LN[l];
+  if (!await ask('مودم ترجیحی تونل‌ها «' + t + '» شود؟ همان لحظه جابه‌جا می‌شوند.')) return render();
+  if (await act('/prefer?line=' + l, {}, 'مودم ترجیحی: ' + t)) { refreshStatus(); setTimeout(refreshTunnels, 1500); }
 }
 function setTheme(v) {
   if (v) document.documentElement.dataset.theme = v; else delete document.documentElement.dataset.theme;
@@ -3073,9 +3256,9 @@ const LIVE = {
   paths: [[refreshPtab, 15], [refreshDevNames, 300]],
   router: [[refreshRtab, 15], [refreshSrv, 300]],
   events: [[refreshTunnels, 10], [refreshRouter, 15], [refreshHealth, 60], [refreshRevents, 15]],
-  subs: [[refreshSubs, 20], [refreshNodes, 60], [refreshTunnels, 60]],
-  lines: [[refreshLines, 15], [refreshRouter, 15]],
-  settings: [[refreshStatus, 20], [refreshCore, 60]],
+  subs: [[refreshSubs, 20], [refreshNodes, 60], [refreshTunnels, 60], [refreshQuota, 60]],
+  lines: [[refreshLines, 15], [refreshRouter, 15], [refreshFo, 10], [refreshLh, 60], [refreshStatus, 30]],
+  settings: [[refreshStatus, 20], [refreshCore, 60], [refreshNotify, 30]],
 };
 const liveLast = new Map(), liveBusy = new Set();
 function runLive(now, force) {   // now: tab opened / window returned; force: explicit manual refresh button
@@ -3208,6 +3391,7 @@ async function refreshRouter() {   // also feeds the live speed of the dashboard
   if (noRouter()) { S.router = S.routerErr = null; return; }
   try { const [st, ls] = await Promise.all([api('/router/status', undefined, { key: 'router_st' }), api('/router/lists', undefined, { key: 'router_ls' })]); S.router = st; S.rlists = ls; S.routerErr = null; }
   catch (e) { if (e && e.aborted) return; S.routerErr = 'روتر پاسخ نداد: ' + e.message; }
+  if (S.tab === 'routing' && !S.macs) try { S.macs = (await api('/router/paths?devs=1')).macs; } catch (e) {}   // the devices a rule can be limited to
   if (S.tab === 'routing') await refreshGeo(false);
   rerender(['routing', 'dash', 'tunnels', 'events']);
 }

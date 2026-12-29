@@ -13,6 +13,9 @@ start_service() {
 }
 
 stop_service() {
+	[ "$action" = restart ] && return 0   # the new daemon goes on with the route and the state of the old one
 	ip route del default metric 1 2>/dev/null
+	mv /tmp/wanfailover.json /tmp/wanfailover.last 2>/dev/null   # a start within ten minutes goes on with its waits
+	echo stopped > /tmp/wanfailover.status
 	return 0
 }

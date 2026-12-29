@@ -6,21 +6,29 @@
 # bytes since the last zero: each tick also hands over a conntrack sample, and the awk banks what each flow had
 # before a zero. Ticks also pass the new lines of the dnsmasq log (names), of the xray access log (exits) and of the
 # xray info log (sniffed names of IP-only destinations -> sni.log; the info log is emptied past 2 MB).
+# This loop alone limits the logs: access.log (8 MB) and dns.log (4 MB) move to <log>.1 and their writer opens a new file.
 #   run              foreground (procd instance 'hist' of /etc/init.d/nuctun)
 #   start | stop     in the background without touching nuctun | status
 D=/tmp/nuctun; E=/etc/nuctun; P=$D/hist.pid; F=$D/hist.fifo
 
 alive() { [ -f $P ] && kill -0 "$(cat $P)" 2>/dev/null; }
 
-# new bytes of log $1 since offset variable $2 into file $3 (the log was rotated when it got smaller)
+# new bytes of log $1 since offset variable $2 into file $3; a log smaller than the offset was rotated: first the rest of $1.1
 chunk() {
 	local s o
 	s=$(wc -c < $1 2>/dev/null) || s=0
 	eval "o=\$$2"
-	[ "$s" -lt "$o" ] && o=0
-	tail -c +$((o + 1)) $1 2>/dev/null | head -c $((s - o)) > $3
+	: > $3
+	[ "$s" -lt "$o" ] && { tail -c +$((o + 1)) $1.1 2>/dev/null >> $3; o=0; }
+	tail -c +$((o + 1)) $1 2>/dev/null | head -c $((s - o)) >> $3
 	eval "$2=$s"
 }
+# the writer keeps the moved file open until it is told; its last lines there are read by the next chunk
+rotate_acc() {   # xray down: back to the old name, unless a starting xray has just made a new file
+	mv $D/access.log $D/access.log.1
+	xray api restartlogger --server=127.0.0.1:10185 >/dev/null 2>&1 || mv -n $D/access.log.1 $D/access.log
+}
+rotate_dns() { mv $D/dns.log $D/dns.log.1; : > $D/dns.log; chown dnsmasq $D/dns.log; kill -USR2 "$(cat $D/dnsmasq.pid)"; }
 
 case "$1" in
 run)
@@ -45,6 +53,8 @@ run)
 		chunk $D/access.log oa $D/hist.acc
 		chunk $D/xray-info.log oi $D/hist.sni
 		[ "$oi" -gt 2000000 ] && { : > $D/xray-info.log; oi=0; }   # xray appends (O_APPEND): truncating is safe
+		[ "$oa" -gt 8000000 ] && rotate_acc
+		[ "$od" -gt 4000000 ] && rotate_dns
 		conntrack -L -f ipv4 > $D/hist.ct 2>/dev/null
 		echo "T $(date +%s)" >&3
 		n=$((n + 1))

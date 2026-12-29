@@ -1,114 +1,322 @@
-#!/bin/sh
-# wanfailover: uplink failover for this side router (OpenWrt).
-#
-# netifd keeps its own default routes, one metric per uplink. This daemon adds
-# one extra default route with metric 1 via the active uplink: the configured
-# primary, or the first backup (in the order of the "line" sections) with a
-# better state.
-# State, from pings sent out through the uplink's device: up = any ext_ip
-# (foreign) answers; noext = only a track_ip (Iranian) does, foreign internet is
-# cut; down = nothing does. Without ext_ip there is no noext. Stopping the
-# daemon removes the metric-1 route, so the router falls back to plain netifd
-# routing.
-#
-# Config: /etc/config/wanfailover (config line '<id>' with option iface, written
-# by the panel)   Switch primary: wan-primary <id>
-# Status: /tmp/wanfailover.status   Log: logread -e wanfailover
+#!/usr/bin/lua
+-- wanfailover: uplink failover for this side router (OpenWrt).
+--
+-- netifd keeps its own default routes, one metric per uplink. This daemon adds one extra default route with metric 1 via the
+-- active uplink. Stopping the service removes it, so the router falls back to plain netifd routing.
+--
+-- State of a line, all of it asked out of its own interface:
+--   up     a foreign address (ext_ip) answers ping and the web works
+--   noext  only Iranian addresses (track_ip) or sites (web_ir) answer: foreign internet is cut
+--   noweb  ping answers but no real web page comes: the package is probably used up
+--   down   nothing answers, or the interface has no link or gateway
+-- Leaving: one lost ping starts a full round at once (every address, twice, with the other lines beside it); only when nothing
+-- of it answers the line is down. No switch because of one packet or one dead address.
+-- Going back to a line of higher priority: only after `stable` seconds without trouble and with at most `loss` % lost pings.
+-- Every return that fails within CALM seconds doubles that wait (up to `stable_max`); CALM seconds without trouble end it.
+-- While it waits, it is used at once when the line in use gets worse than it. A choice by hand (wan-primary) acts at once.
+--
+-- Config: /etc/config/wanfailover, limits and defaults in nucpanel.lua (failover_cfg). The options interval, down and up of older
+-- versions are not read any more (their daemon still finds them after a rollback).
+-- Status: /tmp/wanfailover.json (agent, API, state over a restart), /tmp/wanfailover.status (one line for nuctun-ctl.sh:
+-- primary=lan(up) backup=wan2(up) active=lan [wait=wan2] <time>)
+-- Log: logread -e wanfailover      `wanfailover tell` = send the state to the tunnel server (the daemon runs it at every change)
+package.path = "/usr/lib/nucpanel/?.lua;" .. package.path
+local np = require "nucpanel"
+local jsonc = require "luci.jsonc"
 
-CFG=wanfailover
-STATUS=/tmp/wanfailover.status
-TAG=wanfailover
+local RANK = { up = 3, noext = 2, noweb = 1, down = 0 }
+local CALM = 7200
+local WAKE, HAND, WEB = "/tmp/wanfailover.wake", "/tmp/wanfailover.hand", "/tmp/wanfailover.web."
 
-get() { uci -q get "$CFG.main.$1"; }
-dev_of() { ifstatus "$1" 2>/dev/null | jsonfilter -q -e '@.l3_device'; }
-gw_of() { ifstatus "$1" 2>/dev/null | jsonfilter -q -e '@.route[@.target="0.0.0.0"].nexthop' | head -n 1; }
-
-answers() { # $1 = device, $2 = uci list; success if any address of the list replies through the device
-	local ip
-	for ip in $(get "$2"); do
-		ping -q -c 1 -W 1 -I "$1" "$ip" >/dev/null 2>&1 && return 0
-	done
-	return 1
+-- everything that touches the system; a test sets WF_TEST = its own versions with a clock of its own
+local sys = rawget(_G, "WF_TEST") or {
+	now = function() return tonumber((np.readfile("/proc/uptime") or "0"):match("^[%d.]+")) end,
+	cfg = np.failover_cfg,
+	log = function(s) os.execute("logger -t wanfailover -- " .. np.q1(s)) end,
+	load = function() return np.readjson(np.FAILOVER) or np.readjson("/tmp/wanfailover.last") end,
+	save = function(j, text)
+		np.writejson(np.FAILOVER, j)
+		np.writefile("/tmp/wanfailover.status", text .. os.date(" %Y-%m-%d %H:%M:%S\n"))
+	end,
+	-- { interface = { dev, gw, ip } } of the interfaces with a link; nil = not known now
+	links = function()
+		local d = jsonc.parse(np.exec("ubus call network.interface dump"))
+		if type(d) ~= "table" or type(d.interface) ~= "table" then return nil end
+		local r = {}
+		for _, i in ipairs(d.interface) do
+			local dev, gw = i.l3_device
+			for _, rt in ipairs(i.route or {}) do if rt.target == "0.0.0.0" then gw = gw or rt.nexthop end end
+			if dev and gw and np.trim(np.readfile("/sys/class/net/" .. dev .. "/carrier")) ~= "0" then
+				r[i.interface] = { dev = dev, gw = gw, ip = ((i["ipv4-address"] or {})[1] or {}).address }
+			end
+		end
+		return r
+	end,
+	-- list of { dev, ip, count }, all at the same time; returns { ["dev ip"] = true } for those that answered
+	pings = function(list)
+		local cmd, r = { "p() { ping -q -s 8 -c $3 -W 1 -I $1 $2 >/dev/null 2>&1 && echo \"$1 $2\"; }" }, {}
+		for _, p in ipairs(list) do cmd[#cmd + 1] = string.format("p %s %s %d &", np.q1(p[1]), np.q1(p[2]), p[3]) end
+		for l in np.exec("sh -c " .. np.q1(table.concat(cmd, "\n") .. "\nwait")):gmatch("[^\n]+") do r[l] = true end
+		return r
+	end,
+	-- One real web request in the background. A foreign page must answer 204: a captive or "buy a package" page does not. If it does
+	-- not, the other foreign and the Iranian ones are asked together; those are https, a page of the provider has no certificate for them.
+	-- A name that cannot be resolved tells nothing about the line.
+	web = function(iface, dev, ext, ir)
+		local f, bg = WEB .. iface, {}
+		for n, u in ipairs(ext) do if n > 1 then bg[#bg + 1] = "x ext " .. np.q1(u) .. " &" end end
+		for _, u in ipairs(ir) do bg[#bg + 1] = "x ir " .. np.q1(u) .. " &" end
+		os.remove(f)
+		os.execute(string.format([[(
+x() { c=$(curl -4 -s -o /dev/null -m 5 --interface %s -w '%%{http_code}' "$2"); r=$?
+	[ $r = 6 ] && { echo $1 dns; return; }
+	case "$2" in https:*) [ $r = 0 ];; *) [ "$c" = 204 ];; esac && echo $1 ok || echo $1 bad; }
+R=$(x ext %s); [ "$R" = "ext ok" ] || R="$R
+$(%s
+wait)"
+case "$R" in *"ext ok"*) S=ok;; *"ext bad"*) case "$R" in *"ir ok"*) S=noext;; *"ir bad"*) S=noweb;; *) S=unknown;; esac;; *) S=unknown;; esac
+echo $S > %s.tmp; mv %s.tmp %s ) >/dev/null 2>&1 </dev/null &]], np.q1(dev), np.q1(ext[1]), table.concat(bg, "\n"), f, f, f))
+	end,
+	web_result = function(iface)
+		local s = np.readfile(WEB .. iface)
+		if s then os.remove(WEB .. iface) end
+		return s and np.trim(s)
+	end,
+	route = function(gw, dev)   -- true = it was another one
+		local cur = np.exec("ip route show default metric 1"):match("via (%S+ dev %S+)")
+		if cur == gw .. " dev " .. dev then return false end
+		os.execute("ip route replace default via " .. np.q1(gw) .. " dev " .. np.q1(dev) .. " metric 1")
+		return true
+	end,
+	-- the connections of the old uplink (translated to its address, or the router's own) are dead or lose their route: without their
+	-- entries the next packet goes out of the new line, is refused there, and the app connects again at once
+	flush = function(ip) os.execute(string.format("{ conntrack -D -n %s; conntrack -D -s %s; } >/dev/null 2>&1", np.q1(ip), np.q1(ip))) end,
+	tell = function() os.execute("/usr/sbin/wanfailover tell >/dev/null 2>&1 </dev/null &") end,
+	-- dest line:both of nuctun spreads connections over all modems: keep it off the worse ones
+	both = function() os.execute("[ -f /etc/nuctun/nuctun-ctl.sh ] && sh /etc/nuctun/nuctun-ctl.sh both >/dev/null 2>&1 </dev/null") end,
+	sleep = function(s) os.execute(string.format("[ -p %s ] || mkfifo %s; [ -e %s ] || read -t %d x <>%s", WAKE, WAKE, HAND, math.max(1, math.floor(s + 0.5)), WAKE)) end,
+	hand = function() return os.remove(HAND) ~= nil end,   -- a choice by hand is waiting (wan-primary)
 }
 
-probe() { # $1 = device; prints up | noext | down
-	[ -n "$1" ] || { echo down; return; }
-	answers "$1" ext_ip && { echo up; return; }
-	answers "$1" track_ip || { echo down; return; }
-	[ -n "$(get ext_ip)" ] && echo noext || echo up
-}
+if arg and arg[1] == "tell" then
+	for _ = 1, 3 do
+		local s = np.failover()   -- read again every time: it may have changed
+		if not s then return end
+		local st, wt = {}, {}
+		for _, l in ipairs(s.lines) do
+			st[#st + 1] = l.id .. ":" .. l.state
+			if l.wait > 0 then wt[#wt + 1] = l.id .. ":" .. l.wait end
+		end
+		if np.v2ray_call("POST", string.format("failover?active=%s&primary=%s&state=%s&wait=%s&stable=%d&stable_max=%d", s.active or "", s.primary or "",
+			table.concat(st, ","), table.concat(wt, ","), s.cfg.stable, s.cfg.stable_max), 3) ~= 0 then return end
+		os.execute("sleep 1")
+	end
+	return
+end
 
-uplinks() { # interfaces: the primary, then the other lines in order (without line sections: option backup)
-	local pri i
-	pri=$(get primary); echo "$pri"
-	for i in $(uci show "$CFG" 2>/dev/null | sed -n "s/^$CFG\.[^.]*\.iface='\([A-Za-z0-9_]*\)'$/\1/p" | grep . || get backup); do
-		[ "$i" = "$pri" ] || echo "$i"
-	done
-}
+local L = {}             -- by interface, see line()
+local active, primary    -- interfaces
+local cfg, links, told, spread = nil, {}, nil, nil
 
-rank() { case "$1" in up) echo 2 ;; noext) echo 1 ;; *) echo 0 ;; esac; }
+local function line(i)
+	L[i] = L[i] or { ping = "up", web = "ok", since = -1e9, times = 1, sent = 0, lost = 0, n = 0, suspect = true, due = 0, web_due = 0, web_bad = 0, web_t = -1e9 }
+	return L[i]
+end
+local function state(i) local l = line(i); return l.ping == "up" and l.web ~= "ok" and l.web or l.ping == "up" and "up" or l.ping end
+local function rank(i) return RANK[state(i)] end
+local function hold(l) return math.min(cfg.stable * l.times, math.max(cfg.stable, cfg.stable_max)) end
+local function wait(i, now)   -- seconds until this line is trusted
+	local l = line(i)
+	return math.max(cfg.web > 0 and (l.web_t < l.since or l.web_bad > 0) and 1 or 0, l.since + hold(l) - now)   -- not without a good web check
+end
 
-update() { # $1 = interface; keeps state_<if> (up|noext|down): worse after `down` probes in a row, better after `up`
-	local i="$1" st cnt new r0 r1 need
-	new=$(probe "$(dev_of "$i")")
-	eval st=\${state_$i:-up}
-	eval cnt=\${cnt_$i:-0}
-	r0=$(rank "$st"); r1=$(rank "$new")
-	if [ "$r1" -eq "$r0" ]; then
-		cnt=0
+local function change(i, key, val, now)
+	local l, old = line(i), state(i)
+	l[key], l.n = val, 0
+	local new = state(i)
+	if new == old then return end
+	sys.log(i .. " is " .. new)
+	if RANK[new] < RANK[old] and l.back then
+		l.times, l.back = math.min(l.times * 2, 1024), nil
+		sys.log(string.format("the return to %s did not last: next time it waits %d s", i, hold(l)))
+	end
+	l.since, l.sent, l.lost = now, 0, 0
+	if key == "ping" then l.web_due, l.web_bad = now, 0 end
+end
+
+local function other_better(i) return active and active ~= i and rank(active) or -1 end
+
+-- the answers of one round: ext, track = did any address of that list answer
+local function judge(i, ext, track, now)
+	local l = line(i)
+	local new = (ext or (track and #cfg.ext_ip == 0)) and "up" or track and "noext" or "down"
+	if new == l.ping then l.n, l.suspect = 0, false return end
+	if RANK[new] < RANK[l.ping] then
+		l.n = math.min(l.n, 0) - 1
+		-- after up: noext only when a second round says so too, some foreign addresses are lost more often than the line itself
+		if (new == "down" and l.ping == "up") or l.n <= -2 then change(i, "ping", new, now); l.suspect = false end
 	else
-		# cnt < 0 counts worse probes, > 0 better ones
-		if [ "$r1" -lt "$r0" ]; then
-			need=$(get down || echo 3)
-			[ "$cnt" -gt 0 ] && cnt=0
-			cnt=$((cnt - 1))
-		else
-			need=$(get up || echo 5)
-			[ "$cnt" -lt 0 ] && cnt=0
-			cnt=$((cnt + 1))
-		fi
-		[ "${cnt#-}" -ge "$need" ] && { st=$new; cnt=0; logger -t "$TAG" "$i is $st"; }
-	fi
-	eval state_$i=$st
-	eval cnt_$i=$cnt
-}
+		l.n = math.max(l.n, 0) + 1
+		if l.n >= (active and RANK[new] > rank(active) and 1 or 3) then change(i, "ping", new, now) end
+	end
+end
 
-cleanup() {
-	ip route del default metric 1 2>/dev/null
-	echo "stopped" > "$STATUS"
-	exit 0
-}
-trap cleanup TERM INT
+local function ping_round(order, now)
+	local plan, kind = {}, {}
+	local alarm = active and line(active).suspect and line(active).ping == "up"
+	for _, i in ipairs(order) do
+		local l, k = line(i), links[i]
+		if not k then
+			if l.ping ~= "down" then change(i, "ping", "down", now) end
+			l.suspect, l.due = false, now + cfg.check
+		elseif l.ping == "up" and not l.suspect and not alarm then
+			if now >= l.due then
+				l.at = (l.at or 0) % math.max(1, #cfg.ext_ip) + 1
+				kind[i] = cfg.ext_ip[l.at] or cfg.track_ip[1]
+				plan[#plan + 1] = { k.dev, kind[i], 1 }
+				plan[#plan + 1] = { k.dev, k.gw, 1 }
+			end
+		elseif l.ping == "up" or now >= l.due or alarm then
+			kind[i] = "full"
+			-- twice, so that a late answer counts too; once when the modem itself has just gone silent, or the line is bad already
+			local c = l.ping == "up" and not l.gone and 2 or 1
+			for _, list in ipairs({ cfg.ext_ip, cfg.track_ip }) do
+				for _, ip in ipairs(list) do plan[#plan + 1] = { k.dev, ip, c } end
+			end
+		end
+	end
+	if #plan == 0 then return now end
+	local got = sys.pings(plan)
+	local start = now
+	now = sys.now()
+	for _, i in ipairs(order) do
+		local l, k, what = line(i), links[i], kind[i]
+		if what == "full" then
+			local function any(list) for _, ip in ipairs(list) do if got[k.dev .. " " .. ip] then return true end end return false end
+			judge(i, any(cfg.ext_ip), any(cfg.track_ip), now)
+		elseif what then
+			local ok, gw = got[k.dev .. " " .. what], got[k.dev .. " " .. k.gw]
+			l.sent, l.lost = l.sent + 1, l.lost + (ok and 0 or 1)
+			l.gone, l.gwseen = l.gwseen and not gw and not ok, gw or l.gwseen
+			if ok then l.n = 0 else l.suspect = true end
+		end
+		if what then
+			local bad = active and rank(active) == 0
+			l.due = start + cfg.check * ((i == active or bad) and 1 or l.ping ~= "up" and 2 or state(i) == "up" and wait(i, now) > 0 and 1 or 5)
+		end
+	end
+	return now
+end
 
-active=""
-logger -t "$TAG" "started"
-while true; do
-	want=""; best=-1; states=""; text=""; role=primary
-	for i in $(uplinks); do
-		update "$i"
-		eval s=\$state_$i
-		[ "$(rank "$s")" -gt "$best" ] && { want=$i; best=$(rank "$s"); }
-		states="$states $i:$s"; text="$text$role=$i($s) "; role=backup
-	done
+local function web_round(order, now)
+	for _, i in ipairs(order) do
+		local l, k = line(i), links[i]
+		if cfg.web == 0 then
+			if l.web ~= "ok" then change(i, "web", "ok", now) end
+		elseif l.web_run then
+			local r = sys.web_result(i)
+			if r or now - l.web_run > 30 then
+				l.web_run = nil
+				local bad = l.ping == "up" and (r == "noext" or r == "noweb")
+				l.web_bad = bad and l.web_bad + 1 or 0
+				if bad then
+					if l.web_bad >= 2 and l.web ~= r then change(i, "web", r, now) end
+				else
+					if r == "ok" and l.web ~= "ok" then change(i, "web", "ok", now) end
+					if r ~= "noweb" and r ~= "noext" then l.web_t = now end
+				end
+				local often = i == active or wait(i, now) > 0
+				l.web_due = now + (l.web_bad == 1 and 5 or l.web ~= "ok" and math.min(30, cfg.web) or cfg.web * (often and 1 or 10))
+			end
+		end
+		if cfg.web > 0 and k and l.ping == "up" and not l.web_run and now >= l.web_due then
+			l.web_run = now
+			sys.web(i, k.dev, cfg.web_ext, cfg.web_ir)
+		end
+	end
+end
 
-	gw=$(gw_of "$want"); dev=$(dev_of "$want")
-	if [ -n "$gw" ] && [ -n "$dev" ]; then
-		cur=$(ip route show default metric 1 | awk '{print $3" "$5; exit}')
-		if [ "$cur" != "$gw $dev" ]; then
-			ip route replace default via "$gw" dev "$dev" metric 1
-			# drop NAT state of the old uplink so connections re-establish on the new one
-			[ -n "$active" ] && [ "$active" != "$want" ] && conntrack -F >/dev/null 2>&1
-			logger -t "$TAG" "active uplink: $want ($gw dev $dev)"
-		fi
-		active="$want"
-	fi
-	echo "${text}active=${active:-none} $(date '+%F %T')" > "$STATUS"
-	# dest line:both of nuctun spreads connections over all modems: keep it off the worse ones
-	if [ "$states" != "$both" ]; then
-		both="$states"
-		[ -f /etc/nuctun/nuctun-ctl.sh ] && sh /etc/nuctun/nuctun-ctl.sh both
-	fi
+local function choose(order, now, hand)
+	local cur
+	for _, i in ipairs(order) do cur = cur or (i == active and i or nil) end
+	if hand and (not cur or rank(primary) >= rank(cur)) then return primary, "by hand" end
+	local want = cur or order[1]
+	for _, i in ipairs(order) do if rank(i) > rank(want) then want = i end end
+	if want ~= cur then return want, cur and cur .. " is " .. state(cur) or "start" end
+	for _, i in ipairs(order) do
+		if i == cur then break end
+		local l = line(i)
+		if rank(i) >= rank(cur) and wait(i, now) <= 0 then
+			if l.lost * 100 <= cfg.loss * l.sent then
+				l.back = now
+				return i, "stable again"
+			end
+			sys.log(string.format("%s still loses packets (%d of %d): waiting on", i, l.lost, l.sent))
+			l.since, l.sent, l.lost = now, 0, 0
+		end
+	end
+	return cur
+end
 
-	sleep "$(get interval || echo 5)" &
-	wait $!
-done
+local function report(order, now)
+	local waits = ""
+	local j, text, key, uneven = { up = now, t = os.time(), active = active and cfg.id[active], primary = cfg.id[primary], cfg = { stable = cfg.stable, stable_max = cfg.stable_max },
+		lines = {}, mem = L, iface = active, first = primary }, {}, {}, false
+	for n, i in ipairs(order) do
+		local w = i ~= active and state(i) == "up" and math.ceil(wait(i, now)) or 0
+		j.lines[n] = { id = cfg.id[i], iface = i, state = state(i), wait = w, hold = hold(line(i)) }
+		text[n] = string.format("%s=%s(%s)", n == 1 and "primary" or "backup", i, state(i))
+		key[n] = i .. state(i) .. tostring(w > 0)
+		if w > 0 then waits = waits .. " wait=" .. i end
+		uneven = uneven or w > 0 or state(i) ~= state(order[1])
+	end
+	sys.save(j, table.concat(text, " ") .. " active=" .. (active or "none") .. waits)
+	key = table.concat(key, " ") .. " " .. tostring(active)
+	if key ~= told then told = key; sys.tell() end
+	return uneven and active or ""
+end
+
+-- after a restart of the daemon: the waits and the active line go on where they were
+do
+	local j, now = sys.load(), sys.now()
+	if j and j.mem and j.up and j.up <= now and now - j.up < 600 then
+		L, active, primary = j.mem, j.iface, j.first
+		for _, l in pairs(L) do l.web_run, l.suspect, l.due, l.web_due = nil, true, 0, math.min(l.web_due, now + 60) end
+	end
+end
+sys.log("started")
+
+local first = true
+while true do
+	local now = sys.now()
+	cfg = sys.cfg()
+	links = sys.links() or links
+	local order = cfg.order
+	local hand = sys.hand() or primary and primary ~= order[1]
+	primary = order[1]
+	if primary then
+		if not (first and active and links[active]) then now = ping_round(order, now) end   -- restarted: first the route, then the questions
+		web_round(order, now)
+		for _, i in ipairs(order) do
+			local l = line(i)
+			if state(i) == "up" and now - l.since >= CALM then l.times, l.back = 1, nil end
+		end
+		local want, why = choose(order, now, hand)
+		local k, old = links[want], active
+		if k then
+			if sys.route(k.gw, k.dev) then sys.log(string.format("active uplink: %s (%s dev %s)%s", want, k.gw, k.dev, why and ", " .. why or "")) end
+			active = want
+		end
+		if active ~= old then line(active).due = math.min(line(active).due, now + cfg.check) end   -- from now on it is watched closely
+		if active then line(active).ip = links[active] and links[active].ip or line(active).ip end
+		local pin = report(order, now)
+		if old and old ~= active and line(old).ip then sys.flush(line(old).ip) end
+		if pin ~= spread then spread = pin; sys.both() end
+		first = false
+		local due = math.huge
+		for _, i in ipairs(order) do due = math.min(due, line(i).suspect and line(i).ping == "up" and links[i] and 0 or line(i).due) end
+		if due > now then sys.sleep(math.min(due - now, 10)) end
+	else
+		sys.sleep(5)
+	end
+end

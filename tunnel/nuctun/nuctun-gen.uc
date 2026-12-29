@@ -3,6 +3,7 @@
 //   ucode nuctun-gen.uc real [src]   real outbounds (socks to the tunnel server: {"v2": id} from /etc/nuctun/v2tunnels.json, or an old uci passwall2 node), socks-in 127.0.0.1:1171, api 127.0.0.1:10185
 //   ucode nuctun-gen.uc dry  [src]   same rules, every outbound a blackhole, socks-in :1172, api :10186, access log /tmp/nuctun/acc-ours.log
 //   ucode nuctun-gen.uc route [src]  like dry, but one blackhole outbound per list (L-<name>, L-default): used by the API 'route_test'
+//                                    (NUCTUN_DEV=<mac>: as this LAN device sees it)
 //   ucode nuctun-gen.uc ref          the live Passwall2 config turned into the same dry shape, socks-in :1173, log acc-ref.log
 // Tags seen in the dry access logs are normalised: tunnel, claude (one per tunnel list), direct, block.
 'use strict';
@@ -59,6 +60,15 @@ const dry = (mode == 'dry' || route);
 const isline = (d) => index(d, 'line:') == 0;
 const ltag = (d) => d == 'line:main' ? 'direct' : 'l-' + substr(d, 5);   // dest line:<line id|both|main> -> outbound
 const isip = (e) => !!match(e, /^geoip:|^[0-9.]+(\/[0-9]+)?$|^[0-9a-f:]*:[0-9a-f:]*(\/[0-9]+)?$/);
+
+// A list with devices (MACs) counts only for these LAN devices. Each of them has two inbounds of its own on one port, and nft picks
+// the port by the MAC of the packet (map dev_port, nuctun-force.uc dev): a changed address needs no new config, an unknown device
+// is never taken for another one. DNS is asked per name, not per device, so these lists leave the DNS part alone.
+const devTags = (m) => map(['tcp', 'udp'], (p) => 'd-' + replace(m, ':', '') + '-' + p);
+let devs = [];
+for (let l in cfg.lists) push(devs, ...(l.devices ?? []));
+devs = sort(uniq(devs));
+if (length(devs) > 90) die('more than 90 devices in the rules');   // ports 2110-2199
 
 let cboth;   // country (tunnel of the tunnel server) that runs over both modems: the foreign part of dest line:both
 let outbounds = [], balancers = [], rules = [], dnsServers = [], groupRules = [];
@@ -131,11 +141,12 @@ for (let l in cfg.lists) {
 	let extra = {};
 	if (l.network) extra.network = l.network; else extra.network = 'tcp,udp';
 	if (l.port) extra.port = l.port;
+	if (l.devices) { extra.inboundTag = []; for (let m in l.devices) push(extra.inboundTag, ...devTags(m)); }
 	let add = (m) => push(listRules, { ...m, ...extra, ...t });
 	if (length(doms)) add({ domain: doms, ruleTag: l.name + ' domains' });
 	if (length(ips)) add({ ip: ips, ruleTag: l.name + ' ip' });
 	if (!length(l.entries)) add({ ruleTag: l.name });
-	if (length(doms) && l.dest != 'block') {
+	if (length(doms) && l.dest != 'block' && !l.devices) {
 		let tag = 'dns-' + l.name;
 		// asked from here (out of the active modem), not through a tunnel; line:both also takes foreign names, which the ISP would answer falsely
 		let here = l.dest == 'direct' || (isline(l.dest) && l.dest != 'line:both');
@@ -152,18 +163,26 @@ if (route) {
 }
 rules = [{ inboundTag: ['api-in'], outboundTag: 'api' }, ...groupRules, ...dnsRules, ...listRules];
 
-// client DNS (step 3): dnsmasq (nftset for the kill switch sets) forwards to dns-in; dns-out answers from xray's own dns module
+// client DNS (step 3): dnsmasq (nftset for the kill switch sets) forwards to dns-in; dns-out answers A and AAAA from xray's own dns
+// module. It cannot answer other types (TXT, MX, SRV, ...): they are passed on, through the tunnel to the first server of dns.tunnel
+// (dns-fwd brings them back into routing; no tunnel = no answer). dnsmasq sends the names of the direct lists to dns-in-direct
+// (nuctun-force.uc dns), which passes them on to the first server of dns.direct.
 let dnsOut = [];
 for (let l in cfg.lists) {
 	let doms = filter(l.entries, (e) => !isip(e));
-	if (!length(doms)) continue;
+	if (!length(doms) || l.devices) continue;
 	push(dnsOut, l.dest == 'block' ? { domain: doms, action: 'return', rCode: 0 } : { domain: doms, action: 'hijack', qType: '1,28' });
 }
 push(dnsOut, { qType: '1,28', action: 'hijack' }, { rCode: 0, qType: 65, action: 'return' }, { action: 'direct' });
 if (!dry) {
-	push(outbounds, { tag: 'dns-out', protocol: 'dns', settings: { rewriteNetwork: 'udp',
-		rewriteAddress: direct[0].address, rewritePort: direct[0].port, rules: dnsOut } });
-	splice(rules, 1 + length(groupRules) + length(dnsRules), 0, { inboundTag: ['dns-in'], outboundTag: 'dns-out' });
+	let s = match(dnsAddrs(cfg.dns.tunnel)[0], /^(([a-z]+):\/\/)?([0-9.]+)(:([0-9]+))?/);   // 1.1.1.1, tcp://1.1.1.1:53, https://1.1.1.1/dns-query
+	push(outbounds, { tag: 'dns-out', protocol: 'dns', settings: { rewriteNetwork: (s[2] ?? 'udp') == 'udp' ? 'udp' : 'tcp',
+		rewriteAddress: s[3], rewritePort: int(s[5] ?? 53), rules: dnsOut }, streamSettings: { sockopt: { dialerProxy: 'dns-fwd' } } },
+		{ tag: 'dns-fwd', protocol: 'loopback', settings: { inboundTag: 'dns-fwd' } },
+		{ tag: 'dns-out-direct', protocol: 'dns', settings: { rewriteNetwork: 'udp',
+			rewriteAddress: direct[0].address, rewritePort: direct[0].port, rules: dnsOut } });
+	splice(rules, 1 + length(groupRules) + length(dnsRules), 0, { inboundTag: ['dns-in'], outboundTag: 'dns-out' },
+		{ inboundTag: ['dns-in-direct'], outboundTag: 'dns-out-direct' }, { inboundTag: ['dns-fwd'], ...target('tunnel') });
 }
 
 // one outbound per modem line (dest line:<name>) and l-both = a loopback: Iranian addresses go to the random balancer g-both over
@@ -196,8 +215,17 @@ for (let tag, cc in bal) {
 	push(balancers, { tag, selector: [sel], strategy: { type: 'random' } });
 }
 
+// a transparent inbound pair (nft table inet nuctun redirects TCP / tproxies UDP here)
+function redir(port, tags) {
+	return map(['tcp', 'udp'], (p, i) => ({ tag: tags[i], protocol: 'tunnel', port, sniffing: sniff(),
+		settings: { allowedNetwork: p, followRedirect: true }, streamSettings: { sockopt: { tproxy: p == 'tcp' ? 'redirect' : 'tproxy' } } }));
+}
+let devIn = [];
+for (let i, m in devs) push(devIn, ...redir(2110 + i, devTags(m)));
+
 // real: info level for the 'sniffed domain' lines (TLS SNI / HTTP Host per session); nuctun-hist turns them into
 // sni.log (ip -> name) and keeps xray-info.log small
+const dev = getenv('NUCTUN_DEV');
 const port = route ? 1174 : dry ? 1172 : 1171, apiPort = route ? 10187 : dry ? 10186 : 10185;
 out({
 	log: route ? dryLog('route') : dry ? dryLog('ours') : { loglevel: 'info', error: LOGDIR + '/xray-info.log', access: LOGDIR + '/access.log' },
@@ -206,18 +234,12 @@ out({
 	dns: { queryStrategy: 'UseIP', disableFallbackIfMatch: true, disableCache: false,
 		hosts: { 'dns.google.com': '8.8.8.8', 'cloudflare-dns.com': '1.1.1.1' }, tag: 'dns-global', servers: dnsServers },
 	inbounds: [
-		{ tag: 'socks-in', protocol: 'socks', listen: '127.0.0.1', port, settings: { udp: true, auth: 'noauth' }, sniffing: sniff() },
+		{ tag: route && dev ? devTags(dev)[0] : 'socks-in', protocol: 'socks', listen: '127.0.0.1', port, settings: { udp: true, auth: 'noauth' }, sniffing: sniff() },
 		{ tag: 'api-in', protocol: 'tunnel', listen: '127.0.0.1', port: apiPort, settings: { address: '127.0.0.1' } },
 		...(dry ? [] : [
 			...map([['both-in', 2107], ['one-in', 2108]], (p) => ({ tag: p[0], protocol: 'socks', listen: lanip, port: p[1], settings: { udp: false, auth: 'noauth' } })),
-			{ tag: 'dns-in', protocol: 'tunnel', listen: '127.0.0.1', port: 2102, settings: { allowedNetwork: 'tcp,udp' } }]),
-		// transparent inbounds (step 2): nft table inet nuctun redirects TCP / tproxies UDP of the test device here
-		...(dry ? [] : [
-			{ tag: 'tcp_redir', protocol: 'tunnel', port: 2101, sniffing: sniff(),
-				settings: { allowedNetwork: 'tcp', followRedirect: true }, streamSettings: { sockopt: { tproxy: 'redirect' } } },
-			{ tag: 'udp_redir', protocol: 'tunnel', port: 2101, sniffing: sniff(),
-				settings: { allowedNetwork: 'udp', followRedirect: true }, streamSettings: { sockopt: { tproxy: 'tproxy' } } },
-		]),
+			...map([['dns-in', 2102], ['dns-in-direct', 2103]], (p) => ({ tag: p[0], protocol: 'tunnel', listen: '127.0.0.1', port: p[1], settings: { allowedNetwork: 'tcp,udp' } }))]),
+		...(dry ? [] : [...redir(2101, ['tcp_redir', 'udp_redir']), ...devIn]),
 	],
 	outbounds,
 	routing: { domainStrategy: 'IPOnDemand', domainMatcher: 'hybrid', balancers, rules },

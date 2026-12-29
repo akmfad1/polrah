@@ -5,7 +5,7 @@ local jsonc = require "luci.jsonc"
 local M = {}
 M.DIR = "/tmp/nucpanel"
 M.ETC = "/etc/nucpanel"
-M.VERSION = "1.5"
+M.VERSION = "1.6"
 
 function M.exec(cmd)
 	local p = io.popen(cmd .. " 2>/dev/null")
@@ -14,6 +14,9 @@ function M.exec(cmd)
 	p:close()
 	return out
 end
+
+-- One shell word: outside or free text goes into a command only through this (%q leaves $( ) and backticks alive).
+function M.q1(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
 
 function M.trim(s) return (s or ""):gsub("^%s+", ""):gsub("%s+$", "") end
 
@@ -45,15 +48,26 @@ end
 function M.writejson(path, tbl) return M.writefile(path, jsonc.stringify(tbl)) end
 
 function M.uci_get(cfg, sec, opt)
-	local v = M.trim(M.exec(string.format("uci -q get %s.%s.%s", cfg, sec, opt)))
+	local v = M.trim(M.exec("uci -q get " .. M.q1(cfg .. "." .. sec .. "." .. opt)))
 	if v == "" then return nil end
 	return v
+end
+
+-- { "nucpanel.main.x=value", ... } into /etc/config/nucpanel, empty value = delete the option. All or nothing: on a full disk
+-- "uci commit" leaves an EMPTY file and reports success, so a copy is kept and moved back when the result is not what was set.
+function M.uci_set(set)
+	local cmd = {}
+	for _, s in ipairs(set) do cmd[#cmd + 1] = "uci -q set " .. M.q1(s) end
+	local r = os.execute("cd /etc/config && K=.nucpanel.keep && { cp -p nucpanel $K && cmp -s nucpanel $K || { rm -f $K; exit 1; }; } && { " ..
+		table.concat(cmd, " && ") .. ' && W=$(uci show nucpanel) && uci commit nucpanel && [ "$(uci show nucpanel)" = "$W" ] && rm $K' ..
+		" || { uci -q revert nucpanel; mv $K nucpanel; exit 1; }; } >/dev/null 2>&1")
+	return r == 0 or r == true
 end
 
 -- uci list -> Lua array (uci prints list items space separated and quoted with -q show)
 function M.uci_list(cfg, sec, opt)
 	local res = {}
-	local out = M.exec(string.format("uci -q show %s.%s.%s", cfg, sec, opt))
+	local out = M.exec("uci -q show " .. M.q1(cfg .. "." .. sec .. "." .. opt))
 	for item in out:gmatch("'([^']*)'") do res[#res + 1] = item end
 	return res
 end
@@ -76,7 +90,7 @@ function M.event(kind, text)
 		os.execute("tail -n 300 " .. M.DIR .. "/events.jsonl > " .. M.DIR .. "/events.tmp && mv " ..
 			M.DIR .. "/events.tmp " .. M.DIR .. "/events.jsonl")
 	end
-	os.execute(string.format("logger -t nucpanel %q", kind .. ": " .. text))
+	os.execute("logger -t nucpanel -- " .. M.q1(kind .. ": " .. text))
 end
 
 function M.events_since(since)
@@ -91,38 +105,6 @@ end
 
 function M.clear_events()
 	return M.writefile(M.DIR .. "/events.jsonl", "")
-end
-
--- Is the nuctun tunnel service serving traffic (its nft redirect table exists or its xray runs)?
--- While it is, Passwall2 must not be started: both would redirect the same traffic.
-function M.nuctun_active()
-	local r = os.execute("nft list table inet nuctun >/dev/null 2>&1 || " ..
-		"{ test -s /tmp/nuctun/xray.pid && kill -0 $(cat /tmp/nuctun/xray.pid); } >/dev/null 2>&1")
-	return r == 0 or r == true
-end
-
--- Passwall2 nodes, without credentials. Shunt profiles are separate from
--- their fallback destination nodes and are only included when requested.
-function M.nodes(include_shunt)
-	local res = {}
-	local out = M.exec("uci -q show passwall2 | grep '=nodes$'")
-	for sec in out:gmatch("passwall2%.([%w_]+)=nodes") do
-		local proto = M.uci_get("passwall2", sec, "protocol") or ""
-		local shunt = proto == "_shunt"
-		if sec ~= "examplenode" and proto ~= "" and (include_shunt or not shunt) then
-			res[#res + 1] = {
-				id = sec,
-				name = M.uci_get("passwall2", sec, "remarks") or sec,
-				protocol = proto,
-				address = M.uci_get("passwall2", sec, "address") or "",
-				port = M.uci_get("passwall2", sec, "port") or "",
-				group = M.uci_get("passwall2", sec, "group") or "",
-				balancer = (proto == "_balancing"),
-				shunt = shunt,
-			}
-		end
-	end
-	return res
 end
 
 function M.active_profile()
@@ -174,28 +156,42 @@ function M.lines()
 	return res
 end
 
--- Shunt rule destinations: "" = rule off, "_default" = the profile's default
--- node, "_direct", "_blackhole", or a node id.
-M.SPECIAL_TARGETS = { _default = true, _direct = true, _blackhole = true }
+-- Failover (/usr/sbin/wanfailover). Its last word: { active, primary = line ids, lines = { { id, iface, state, wait, hold } }, cfg };
+-- nil = stopped, unreadable, or older than a minute (the daemon writes it every few seconds).
+M.FAILOVER = "/tmp/wanfailover.json"
+function M.failover()
+	local j = M.readjson(M.FAILOVER)
+	local up = tonumber((M.readfile("/proc/uptime") or ""):match("^[%d.]+"))
+	if type(j) ~= "table" or type(j.lines) ~= "table" or not up or not j.up or j.up > up + 1 or up - j.up > 60 then return nil end
+	return j
+end
 
--- Rules of a shunt profile in uci order (= priority), limited to the profile's
--- shunt_group when it has one.
-function M.shunt_rules(profile, pw, order)
-	if not pw then pw, order = M.uci_show("passwall2") end
-	local res = {}
-	local p = pw[profile or ""]
-	if not p or p.protocol ~= "_shunt" then return res end
-	for _, sec in ipairs(order) do
-		local r = pw[sec]
-		if r and r[".type"] == "shunt_rules" and
-			((p.shunt_group or "") == "" or (r.group or "") == p.shunt_group) then
-			local target = p[sec] or ""
-			local tname = target
-			if pw[target] then tname = pw[target].remarks or target end
-			res[#res + 1] = { id = sec, name = r.remarks or sec, target = target, target_name = tname }
-		end
+-- its numbers: { default, lowest, highest }. check = seconds between two pings of the active modem; stable, stable_max = calm seconds before
+-- going back and the most it grows to after failed returns; loss = % of lost pings allowed meanwhile; web = seconds between two web checks, 0 = none
+M.FAILOVER_NUM = { check = { 2, 1, 10 }, stable = { 300, 30, 3600 }, stable_max = { 3600, 30, 43200 }, loss = { 10, 0, 50 }, web = { 60, 0, 3600 } }
+local FO_LIST = {
+	ext_ip = "", track_ip = "",
+	web_ext = "http://www.gstatic.com/generate_204 http://cp.cloudflare.com/generate_204",
+	web_ir = "https://www.shaparak.ir/ https://www.aparat.com/robots.txt",
+}
+-- those numbers and lists, order = interfaces (the primary first, then the lines in their order), id = line id by interface
+function M.failover_cfg()
+	local cfg, secs = M.uci_show("wanfailover")
+	local m, r = cfg.main or {}, { order = {}, id = {} }
+	for k, d in pairs(M.FAILOVER_NUM) do r[k] = math.max(d[2], math.min(d[3], math.floor(tonumber(m[k]) or d[1]))) end
+	for k, d in pairs(FO_LIST) do
+		r[k] = {}
+		for v in (m[k] or d):gsub("'", " "):gmatch("%S+") do table.insert(r[k], v) end   -- uci shows a list as 'a' 'b'
 	end
-	return res
+	local function add(i, id)
+		if i and i ~= "" and not r.id[i] then r.order[#r.order + 1] = i; r.id[i] = id end
+	end
+	local ids = {}
+	for _, s in ipairs(secs) do if cfg[s][".type"] == "line" and cfg[s].iface then ids[cfg[s].iface] = s end end
+	add(m.primary, ids[m.primary or ""] or m.primary)
+	for _, s in ipairs(secs) do if cfg[s][".type"] == "line" then add(cfg[s].iface, s) end end
+	if not next(ids) then for i in (m.backup or ""):gsub("'", " "):gmatch("%S+") do add(i, i) end end   -- written before there were lines
+	return r
 end
 
 -- Kill switch state from /usr/sbin/killswitch (absent = not installed):
@@ -230,44 +226,26 @@ function M.ks_group(ks, id)
 	return nil
 end
 
--- Local VPN cores with a socks port, one per uplink: managed in their own program; here only their Passwall2 nodes for setnode.
--- /etc/config/nucpanel: config mozilla '<id>' with address, user or token, node (Passwall2 node) and route (balancer of
--- this line with the other line as fallback).
-function M.mozilla_list()
-	local cfg, order = M.uci_show("nucpanel")
-	local res = {}
-	for _, sec in ipairs(order) do
-		local m = cfg[sec]
-		if m[".type"] == "mozilla" and m.address and (m.user or m.token) then
-			res[#res + 1] = { node = m.node or "", route = m.route or "" }
-		end
+-- Volume of every LAN device since the start of nlbwmon's month: { { ip, mac, rx, tx } }
+function M.usage()
+	local nl, idx, res = jsonc.parse(M.exec("nlbw -c json -g ip,mac")) or {}, {}, {}
+	for i, c in ipairs(nl.columns or {}) do idx[c] = i end
+	for _, row in ipairs(nl.data or {}) do
+		res[#res + 1] = { ip = row[idx.ip], mac = row[idx.mac], rx = row[idx.rx_bytes] or 0, tx = row[idx.tx_bytes] or 0 }
 	end
 	return res
 end
 
--- Is this Passwall2 node one of the Mozilla destinations (both-lines balancer, a line's
--- balancer or a line's own node)?
-function M.mozilla_node(node)
-	if not node or node == "" then return false end
-	if node == M.cfg("mozilla_balancer", "blc_mozilla") then return true end
-	for _, m in ipairs(M.mozilla_list()) do
-		if node == m.node or node == m.route then return true end
-	end
-	return false
-end
+-- CA of the tunnel server's panel, sent by it (v2ray_link): from then on it is called over HTTPS and must prove itself.
+M.PANEL_CA = M.ETC .. "/panel-ca.crt"
 
--- Mozilla carries TCP 80/443/8080/8443 only: while a Mozilla destination is the default node,
--- the shunt rule mozilla_nonweb_rule (other ports) goes to mozilla_nonweb_target; otherwise it is off.
--- Changes uci only (the caller restarts Passwall2).
-function M.mozilla_nonweb(profile, node)
-	local rule = M.cfg("mozilla_nonweb_rule", "")
-	if rule == "" or M.trim(M.exec("uci -q get passwall2." .. rule)) ~= "shunt_rules" then return end
-	if M.mozilla_node(node) then
-		os.execute("uci set passwall2." .. profile .. "." .. rule .. "=" .. M.cfg("mozilla_nonweb_target", "blc_main") ..
-			" && uci commit passwall2")
-	else
-		os.execute("uci -q delete passwall2." .. profile .. "." .. rule .. "; uci commit passwall2")
-	end
+-- The token of the request is the one of uci, or the old one while a change is not finished (token_done);
+-- with https_only nothing is accepted over plain HTTP. Returns the token, or nil and the reason.
+function M.auth()
+	local got = (os.getenv("HTTP_AUTHORIZATION") or ""):match("^Bearer%s+(%S+)$")
+	if M.cfg("https_only") == "1" and os.getenv("HTTPS") ~= "on" then return nil, "HTTPS only" end
+	if got and (got == M.cfg("token") or got == M.cfg("token_old")) then return got end
+	return nil, "bad token"
 end
 
 -- V2ray service (the tunnel server, xray): its small status/control API (v2ray-api).
@@ -276,8 +254,10 @@ function M.v2ray_call(method, path, timeout)
 	local cfg = M.uci_show("nucpanel")
 	local v = cfg.v2ray
 	if not v or not v.address or not v.token then return 0, nil end
-	local out = M.exec(string.format("curl -s -m %d --connect-timeout 2 -X %s -H 'Authorization: Bearer %s' -w '\\n%%{http_code}' 'http://%s:%s/%s'",
-		timeout or 8, method, v.token, v.address, v.port or "8780", path))
+	local tls = M.readfile(M.PANEL_CA) ~= nil
+	local out = M.exec(string.format("curl -s -m %d --connect-timeout 2 %s -X %s -H %s -w '\\n%%{http_code}' %s",
+		timeout or 8, tls and "--cacert " .. M.PANEL_CA or "", method, M.q1("Authorization: Bearer " .. v.token),
+		M.q1((tls and "https://" or "http://") .. v.address .. ":" .. (v.port or "8780") .. "/" .. path)))
 	local data, code = out:match("^(.*)\n(%d+)$")
 	return tonumber(code or "") or 0, (data and data ~= "") and jsonc.parse(data) or nil
 end

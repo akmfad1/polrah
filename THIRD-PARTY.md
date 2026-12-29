@@ -16,4 +16,5 @@ None of these is part of this repository. Each has its own licence.
 
 ## Services asked at run time
 Cloudflare (exit address and country, latency, speed test), gstatic.com, ipapi.co, ipwho.is, ipify.org, icanhazip.com and
-checkip.amazonaws.com (public address of a modem or a tunnel), iptoasn.com (network names), GitHub (versions of xray and of the geo files).
+checkip.amazonaws.com (public address of a modem or a tunnel), ip-api.com and ip2location.io (country of the exits), shaparak.ir and
+aparat.com (does the web work over a modem), tapi.bale.ai and api.telegram.org (only with alerts switched on), iptoasn.com (network names), GitHub (versions of xray and of the geo files).

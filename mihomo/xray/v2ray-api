@@ -1,24 +1,28 @@
 #!/usr/bin/python3
-"""PolRah: API and web panel of the tunnel server; also read by the router CGI (a=v2ray, a=v2ray_prefer).
+"""PolRah: API and web panel of the tunnel server; also read by the router (nucpanel a=v2ray, agent, nuctun).
 GET  /status                 JSON: preferred line, per country port, active line/node/delay/exit IP, live node counts
 GET  /subs                   JSON: remaining quota / expiry of every subscription (written by v2ray-update)
 GET  /ipowner?ips=a,b    JSON: owner network (ASN, country, short name) of public IPv4 addresses (paths tab)
 GET  /tcping                JSON: TCP connect time (ms) to every node server out of the card of each line, cached 20 s
-POST /prefer?line=<line id>   the watcher moves every tunnel at once; the xray config follows, applied live (no restart)
+POST /prefer?line=<line id>|router   the watcher moves every tunnel at once; the xray config follows, applied live (no restart)
+POST /failover?active=..  the router tells which modem it uses and how the others are (wanfailover), see "Modems" below
 Every request needs "Authorization: Bearer <token in /etc/mihomo/panel.token>" (router CGI) or the cookie of a panel login.
+HTTPS and plain HTTP share the port: see "Certificates and tokens" below. `v2ray-api --token new|done|undo` changes the tokens.
 Web panel: GET /app/ (static, no login needed to load it), POST /login {user:"admin",pass} -> cookie, and the panel API
 (/lines, /lines/save|confirm, /routerlink, /setup/done, /subscriptions, /sub/add|edit|delete|via, /nodes, /node/add|edit|rename|delete|test, /tunnel/kill, /job, /job/start, /tcping/force, /core, /core/check,
+/notify, /notify/test|chats, /quota: alerts on the phone and the forecast of the packages,
 /srvtest, /srvtest/save|delete: path of every modem to the servers of the user's list,
-/update, /update/check: a newer version in the public repository, /sitefind: domains a web site uses);
+/update, /update/check: a newer version in the public repository, /sitefind: domains a web site uses,
+/linehist?days=1|7|30: outages and ping of the modems and the default tunnel, /report: diagnostic report without secrets);
 see the section below.
 Password: POST /passwd {old,new} from a logged-in panel, or `v2ray-api --setpass [password]`. Logins of the listeners are never returned."""
-import base64, contextlib, hashlib, hmac, json, os, random, re, secrets, socket, sqlite3, struct, subprocess, sys, threading, time, urllib.error, urllib.request
+import base64, builtins, contextlib, datetime, hashlib, hmac, json, os, random, re, secrets, socket, socketserver, sqlite3, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, urljoin
 
 # V2_* environment variables only for a side-by-side test copy (other dirs and ports); the service sets none
-VERSION = "1.2"   # of PolRah: raise it with every public release, /update/check looks for a higher one in the public repository
+VERSION = "1.3"   # of PolRah: raise it with every public release, /update/check looks for a higher one in the public repository
 E = os.environ.get("V2_ETC", "/etc/mihomo")
 X, S = E + "/xray", os.environ.get("V2_STATE", "/var/lib/mihomo")
 SHARE = os.environ.get("V2_SHARE", "/usr/share/nucpanel-v2ray")
@@ -88,7 +92,7 @@ def status():
     except OSError:
         updated = 0
     # phase 2: the Delphi app shows the watcher events (tray notifications) and the subscriptions' quota
-    return {"ok": True, "prefer": prefer_get(), "lines": lines_public(), "lan": NET["lan"], "router": NET.get("router", ""), "config_time": updated, "countries": res,
+    return {"ok": True, "prefer": prefer_get(), "follow": prefer_raw() == "router", "modems": modems_state(), "lines": lines_public(), "lan": NET["lan"], "router": NET.get("router", ""), "config_time": updated, "countries": res,
             "events": CTRL["events"][-30:], "subs": subs()["subscriptions"], "hide": hide_get(), "setup": setup_get()}
 
 
@@ -98,7 +102,7 @@ def subs():
     for name in sorted(n[4:-5] for n in os.listdir(S) if n.startswith("sub.") and n.endswith(".json")):
         d = load(S + "/sub." + name + ".json", {})
         if d.get("remaining") or d.get("expire"):
-            res.append({"name": name, "remaining": d.get("remaining", ""), "expire": d.get("expire", "")})
+            res.append({"name": name, "remaining": d.get("remaining", ""), "expire": d.get("expire", ""), "days": NMEM["quota"].get("s:" + name, {}).get("days")})
     return {"ok": True, "subscriptions": res}
 
 
@@ -156,7 +160,7 @@ def tcping():
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Web panel (http://<lan ip>:8780/app/): login with a password (cookie session) or the router's Bearer token.
+# Web panel (https://<lan ip>:8780/app/): login with a password (cookie session) or the router's Bearer token.
 # State: /etc/mihomo/subs.json (subscriptions), /etc/mihomo/manual.json (hand-added share links), both mode 600.
 # ---------------------------------------------------------------------------------------------------------------
 WEB = os.environ.get("V2_WEB", SHARE + "/web")
@@ -176,7 +180,7 @@ CRED_RE = re.compile(r"^[^\s'\"]{1,128}$")
 def is_lan(ob):
     s = ob.get("settings") if isinstance(ob.get("settings"), dict) else {}
     return is_lan_ip(s.get("address", ""))
-MIME = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "qrcode.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8", "router.tgz": "application/gzip", "favicon.svg": "image/svg+xml", "Vazirmatn.woff2": "font/woff2"}
+MIME = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "qrcode.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8", "router.tgz": "application/gzip", "router.sha256": "text/plain", "ca.crt": "application/x-x509-ca-cert", "favicon.svg": "image/svg+xml", "Vazirmatn.woff2": "font/woff2"}
 SESSIONS = {}        # sha256(sid) -> expiry, kept in SESSIONS_FILE so a restart does not log anybody out
 FAILS = {}           # client ip -> recent failed login times
 SESSION_TTL = 30 * 86400
@@ -200,6 +204,16 @@ def sessions_changed(keep=None):
             save_json(SESSIONS_FILE, SESSIONS)
         except Exception:
             pass
+
+
+def save_private(path, data):
+    """Mode 600; the old file stays until the new one is on the disk."""
+    tmp = path + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode() + b"\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def save_json(path, obj):
@@ -467,13 +481,8 @@ def nodes():
     """Every node of the merged list with its country, live state, last TCP ping and exit IP per line."""
     allnodes = load(S + "/nodes.json", [])
     known, geo = load(S + "/countries.json", {}), load(GEO, {})
-    cfg = load(X + "/config.json", {})
-    outs = {o.get("tag", "") for o in cfg.get("outbounds", [])}   # only nodes of tunnels in service have outbounds
-    try:
-        with urllib.request.urlopen(METRICS, timeout=4) as r:
-            obs = json.load(r).get("observatory", {})
-    except Exception:
-        obs = {}
+    obs = observatory() or {}
+    outs = xconf()["outs"]                    # only nodes of tunnels in service have outbounds
     exits = {}
     for e in load(S + "/exits.json", []):
         exits.setdefault(e["tag"], {})[LINES.get(str(e["line"]), "")] = {"ip": e.get("ip", ""), "loc": e.get("loc", "")}
@@ -507,8 +516,8 @@ def nodes():
                     "country": known.get(tag, {}).get("loc", ""), "country_time": known.get(tag, {}).get("time", ""),
                     "alt": geo_other(known.get(tag, {}), geo),   # other countries by other services: unsure
                     "exit": exits.get(tag, {}), "applied": any("e%s|%s" % (i, tag) in outs for i in LINES),
-                    # None: not watched on that modem (no outbound there)
-                    "alive": {l: bool(obs.get("e%s|%s" % (i, tag), {}).get("alive")) if "e%s|%s" % (i, tag) in outs else None for i, l in LINES.items()},
+                    # None: not watched on that modem (no outbound there, or the modem is set aside)
+                    "alive": {l: obs.get("e%s|%s" % (i, tag), {}).get("alive") for i, l in LINES.items()},
                     "delay": {l: obs.get("e%s|%s" % (i, tag), {}).get("delay") for i, l in LINES.items()},
                     "tcp": {l: t.get(l) for l in LINES.values()} if t else None,
                     "manual": manual.get(name) if source == "Manual" else None})
@@ -531,6 +540,10 @@ def hist_db():
     with contextlib.closing(sqlite3.connect(HIST_DB, timeout=10)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS sample(h INTEGER, key TEXT, line TEXT, n INTEGER, up INTEGER, ms INTEGER, PRIMARY KEY(key, line, h))")
         db.execute("CREATE TABLE IF NOT EXISTS test(t INTEGER, key TEXT, line TEXT, ok INTEGER, ms INTEGER, mbps REAL, loc TEXT, err TEXT DEFAULT '')")
+        db.execute("CREATE TABLE IF NOT EXISTS quota(key TEXT, t INTEGER, mb REAL, exp TEXT, PRIMARY KEY(key, t))")
+        db.execute("CREATE TABLE IF NOT EXISTS usage(mac TEXT, day TEXT, mb REAL, PRIMARY KEY(mac, day))")
+        db.execute("CREATE TABLE IF NOT EXISTS lat(key TEXT, b INTEGER, n INTEGER, lost INTEGER, ms INTEGER, max INTEGER, PRIMARY KEY(key, b)) WITHOUT ROWID")
+        db.execute("CREATE TABLE IF NOT EXISTS span(key TEXT, t INTEGER, e INTEGER, state TEXT, PRIMARY KEY(key, t)) WITHOUT ROWID")
         cols = {r[1] for r in db.execute("PRAGMA table_info(test)")}
         if "err" not in cols:
             db.execute("ALTER TABLE test ADD COLUMN err TEXT DEFAULT ''")
@@ -1132,7 +1145,7 @@ ver_key = lambda v: [int(x) for x in v.split(".")] if v else []
 def update_get():
     """GET /update: the installed version and the last look at the public repository."""
     c = load(S + "/update.json", None)
-    return {"ok": True, "version": VERSION, "check": c, "newer": bool(c) and ver_key(c["latest"]) > ver_key(VERSION)}
+    return {"ok": True, "version": VERSION, "ca": ca_print(), "check": c, "newer": bool(c) and ver_key(c["latest"]) > ver_key(VERSION)}
 
 
 def update_check(b):
@@ -1276,10 +1289,11 @@ def job_status():
 # Tunnels. Every key of ports.json is a tunnel = socks inbound + xray balancer
 # of the same tag; settings in /etc/mihomo/tunnels.json, the groups of each balancer in /etc/mihomo/xray/groups.json
 # (written by v2ray-update --build). The watcher picks the outbound of every tunnel by its policy and pins it with
-# "xray api bo" (live, no restart; an override ignores health, so it is re-checked every WATCH_S seconds):
+# "xray api bo" (live, no restart; an override ignores health, so the pins are read back every WATCH_S seconds):
 #   manual node on the preferred line > same node on the other line > own members (preferred line, then other)
-#   > own members of an unsure country (only a tunnel with a country ticked) > backup tunnels in order. A pick that is still alive in the best alive group is kept (no needless switches).
-#   Nothing alive: the override is removed and the balancer's own leastLoad / fallbackTag block decides.
+#   > own members of an unsure country (only a tunnel with a country ticked) > backup tunnels in order.
+#   A pick that still works is kept until a node of a better group has worked for CALM_S. Another line than the preferred one
+#   counts only while it is really working ("Modems" below). Nothing alive: the last pick stays, so nothing leaves by a modem that is set aside.
 # GET  /tunnels                      settings, members, current pick and why, of every tunnel
 #   line "both": its manual node on every modem at once, unpinned (a random modem per connection, one exit address) while
 #   all answer, pinned to one that does when another is down, then the backups.
@@ -1291,9 +1305,10 @@ def job_status():
 # off: true = out of service (kept with its port and settings; its port is blocked, the observatory does not probe its nodes
 #      (unless another tunnel uses them), the panel dashboard and the Delphi app do not show it).
 # ---------------------------------------------------------------------------------------------------------------
-WATCH_S = 10
+WATCH_S, TICK_S = 10, 1
 TUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
-CTRL = {"state": {}, "events": [], "wake": threading.Event(), "lock": threading.Lock(), "repick": set()}
+CTRL = {"state": {}, "events": [], "wake": threading.Event(), "lock": threading.Lock(), "repick": set(),
+        "pin": {}, "full": -1e9, "recheck": False, "use": {}, "lead": None, "flow": {}, "rx": {}, "down": {}}
 GROUP_NAMES = {"manual": "دستی", "own": "خودکار", "unsure": "خودکار با کشور نامطمئن", "both": "هر دو مودم", "one": "فقط یک مودم"}
 
 
@@ -1335,8 +1350,11 @@ def ctrl_event(tid, text):
         pass
 
 
-def switch_reason(obs, groups, old, new):
-    """Why a tunnel left group old for group new ([(name, tags)] in policy order)."""
+def switch_reason(obs, groups, old, new, pin, want):
+    """Why a tunnel left group old (outbound pin) for group new (outbound want); groups = [(name, tags)] in policy order."""
+    l = LINES.get(pin[1]) if pin and pin.startswith("e") else None
+    if l and not CTRL["use"].get(l) and (want or "")[:2] != pin[:2]:
+        return "مودم %s کنار گذاشته شد: %s" % (line_name(line_n(l)), line_fa(l))
     names = [n for n, _ in groups]
     tags_of = dict(groups)
     if old not in names or (new is not None and new not in names):
@@ -1345,11 +1363,10 @@ def switch_reason(obs, groups, old, new):
     tags = tags_of[old] if down else tags_of.get(new, [])
     if not tags or not tags[0].startswith("e"):
         return "زنجیره دوباره جواب داد" if not down else "زنجیره جواب نمی‌دهد"
-    l = tags[0][1]
-    line = line_name(l)
+    line = line_name(tags[0][1])
     if not down:
         return line + " دوباره جواب داد"
-    subj = [k for k in obs if k.startswith("e%s|" % l)]
+    subj = [k for k in obs if k.startswith("e%s|" % tags[0][1])]
     if len(subj) > 2 and not any(obs[k].get("alive") for k in subj):
         return "مودم %s: هیچ گرهی جواب نمی‌دهد" % line
     if len(tags) == 1:
@@ -1357,13 +1374,476 @@ def switch_reason(obs, groups, old, new):
     return "%d گره روی %s جواب نمی‌دهند" % (len(tags), line)
 
 
+_CACHE = {}
 
-def observatory():
+
+def cached(path, default=None, make=lambda d: d):
+    """make(content) of a JSON file, read again only when the file has changed. Not for changing."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return default
+    c = _CACHE.get(path)
+    if not c or c[0] != (st.st_mtime_ns, st.st_ino):
+        d = load(path, None)
+        if d is None:
+            return default
+        c = _CACHE[path] = ((st.st_mtime_ns, st.st_ino), make(d))
+    return c[1]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Modems. Which line the tunnels with line "auto" take: a fixed one, or the active modem of the router ("router" in $E/prefer, and the
+# default with a router). The router tells every change (POST /failover) and is asked every FO_S seconds in case that was lost; it is
+# also the judge of what may be used: a line that is down, without web or still waiting to be trusted is not (usable()).
+# Not in touch with the router for FO_LOST seconds, or no router: the last line stays the preferred one and only our own look at the lines
+# (line_check: one small ping, all addresses twice when it is lost) decides, with the same calm time before a line is used again.
+# ---------------------------------------------------------------------------------------------------------------
+FO_S, FO_LOST, LINE_CALM = 10, 35, 7200
+FOLLOW = S + "/follow"                        # the line followed last, for v2ray-update and the next start
+FO = {"t": -1e9, "told": -1e9, "active": "", "state": {}, "wait": {}, "stable": 300, "stable_max": 3600, "old": 0}
+FO_LOCK = threading.Lock()
+LW = {}                                       # line id -> own look at it
+CHECK_IPS = ("1.1.1.1", "8.8.8.8", "4.2.2.4")
+POOL = ThreadPoolExecutor(24)
+
+
+def bg(f, *a):
+    """Run f in the background; an error goes to the journal."""
+    def go():
+        try:
+            f(*a)
+        except Exception as e:
+            print("%s: %s: %s" % (f.__name__, type(e).__name__, e), file=sys.stderr)
+    POOL.submit(go)
+
+
+def prefer_raw():
+    """What is chosen: a line id, "router", or "" (nothing yet and no router)."""
+    try:
+        v = open(E + "/prefer").read().strip()
+    except OSError:
+        v = ""
+    return v if v in LINES.values() else "router" if NET.get("router") else ""
+
+
+def prefer_get():
+    """The line that "auto" means now."""
+    v = prefer_raw()
+    v = FO["active"] if v == "router" else v
+    return v if v in LINES.values() else next(iter(LINES.values()))
+
+
+def fo_fresh():
+    return time.monotonic() - FO["t"] < FO_LOST
+
+
+def fo_take(active, state, wait, asked=None, **num):
+    """The router's word about its modems. asked = when we asked for it: older than what it told by itself meanwhile = no news."""
+    ids = set(LINES.values())
+    with FO_LOCK:
+        now = time.monotonic()
+        if asked is not None and asked < FO["told"]:
+            return
+        old = dict(FO)
+        FO.update(t=now, state={k: v for k, v in state.items() if k in ids}, wait={k: int(v) for k, v in wait.items() if k in ids and int(v) > 0},
+                  **{k: max(30, min(43200, int(v))) for k, v in num.items() if v})
+        if asked is None:
+            FO["told"] = now
+        if active in ids:
+            FO["active"] = active
+        if FO["active"] != old["active"]:
+            with open(FOLLOW + ".new", "w") as f:
+                print(FO["active"], file=f)
+            os.replace(FOLLOW + ".new", FOLLOW)
+    bg(lh_spans, [(k, v, time.time()) for k, v in FO["state"].items() if v in ("up", "noext", "noweb", "down")])
+    if (FO["active"], FO["state"], set(FO["wait"])) != (old["active"], old["state"], set(old["wait"])):
+        CTRL["wake"].set()
+
+
+def fo_told(query):
+    """POST /failover?active=<id>&primary=<id>&state=<id>:up,<id>:down&wait=<id>:<s>&stable=&stable_max="""
+    q = {k: v[0] for k, v in parse_qs(query).items()}
+    pairs = lambda s: dict(x.split(":", 1) for x in s.split(",") if ":" in x)
+    fo_take(q.get("active"), pairs(q.get("state", "")), pairs(q.get("wait", "")), stable=q.get("stable"), stable_max=q.get("stable_max"))
+    return 200, {"ok": True}
+
+
+def fo_ask():
+    asked = time.monotonic()
+    if FO["old"] <= 0:
+        code, r = router_call("failover", timeout=5, post=False, base=RPANEL_URL)
+        if code == 200 and r.get("running"):
+            return fo_take(r.get("active"), {l["id"]: l["state"] for l in r["lines"]}, {l["id"]: l["wait"] for l in r["lines"]}, asked,
+                           stable=r["cfg"]["stable"]["v"], stable_max=r["cfg"]["stable_max"]["v"])
+        if code != 400:
+            return
+        FO["old"] = 30                        # a router part from before this: its agent knows the modems too; ask again in 5 minutes
+    FO["old"] -= 1
+    code, r = router_call("status", timeout=5, post=False, base=RPANEL_URL)
+    if code == 200 and any(m.get("active") for m in r.get("modems") or []):
+        fo_take(next(m["line"] for m in r["modems"] if m.get("active")), {m["line"]: m["state"] for m in r["modems"] if m.get("state")}, {}, asked)
+
+
+def fo_loop():
+    while True:
+        try:
+            if NET.get("router"):
+                fo_ask()
+                bg(lh_ring)
+                bg(tunnels_used)              # which tunnels are watched most closely
+        except Exception as e:
+            print("failover: %s: %s" % (type(e).__name__, e), file=sys.stderr)
+        time.sleep(FO_S if fo_fresh() else 3)
+
+
+# History of the lines and the default tunnel ("tun") for HIST_DAYS, from the router's own words. lat: ping per 5 minutes, out of the agent's ring of
+# one hour (a=latency), so an hour without this service leaves no hole. span: from t to e the state was the same; no span = nobody could tell (no data).
+LH_STEP, LH_GAP, LH_JOIN = 300, 300, 60      # the same state again within LH_GAP goes on; another one within LH_JOIN follows without a hole
+LH = {}                                       # key -> [t, e, state, e on the disk]
+LH_NEXT = {"t": -1e9}
+LH_LOCK = threading.Lock()
+
+
+def lh_spans(words):
+    """words: [(key, state, time)] in the order of time."""
+    rows = {}
+    with LH_LOCK, contextlib.ExitStack() as x:
+        db = None
+        if not LH:
+            db = x.enter_context(hist_db())
+            LH.update((k, [t, e, st, e]) for k, t, e, st in db.execute("SELECT key, max(t), e, state FROM span GROUP BY key"))
+        for key, state, now in words:
+            now, s = int(now), LH.get(key)
+            if s and 0 < s[1] - now < 3600:   # told late
+                continue
+            if s and s[2] == state and 0 <= now - s[1] <= LH_GAP:
+                s[1] = now
+                if now - s[3] >= 60:
+                    rows[key, s[0]] = s
+                continue
+            if s and 0 <= now - s[1] <= LH_JOIN:
+                s[1] = now
+                rows[key, s[0]] = s
+            s = LH[key] = [now, now, state, now]
+            rows[key, now] = s
+        if rows:
+            db = db or x.enter_context(hist_db())
+            db.executemany("INSERT INTO span VALUES (?,?,?,?) ON CONFLICT(key, t) DO UPDATE SET e = excluded.e, state = excluded.state",
+                           [(k, t, s[1], s[2]) for (k, t), s in rows.items()])
+            for s in rows.values():
+                s[3] = s[1]
+
+
+def lh_ring():
+    """Take over the router's ring every LH_STEP seconds. A bucket seen twice keeps the fuller one."""
+    if time.monotonic() < LH_NEXT["t"]:
+        return
+    LH_NEXT["t"] = time.monotonic() + 30
+    code, ring = router_call("latency", timeout=20, post=False, base=RPANEL_URL)
+    if code != 200 or not isinstance(ring, list):
+        return
+    LH_NEXT["t"] += LH_STEP - 30
+    now = int(time.time())
+    ring = sorted((s for s in ring if isinstance(s.get("t"), int) and now - 3900 < s["t"] < now + 60), key=lambda s: s["t"])   # a clock not yet set tells nothing
+    ok = [s.get("tun") is not None for s in ring]
+    last = LH.get("tun", (0, 0))[1]
+    lh_spans([("tun", "up" if ok[i] or (i and ok[i - 1]) and ok[i + 1] else "down", s["t"])   # like the agent: one lost sample is no outage
+              for i, s in enumerate(ring[:-1]) if s["t"] > last and (i or ok[i] or not ok[1])])
+    with hist_db() as db:
+        first = {**dict(db.execute("SELECT key, min(t) FROM span GROUP BY key")), "tun": 0}   # a line that is new was not lost before
+        rows = {}
+        for s in ring:
+            for k in ["tun", *LINES.values()]:
+                if s["t"] >= first.get(k, now + 60):
+                    v, x = s.get(k), rows.setdefault((k, s["t"] // LH_STEP), [0, 0, 0, 0])
+                    x[:] = x[0] + 1, x[1] + (v is None), x[2] + (v or 0), max(x[3], v or 0)
+        db.executemany("INSERT INTO lat VALUES (?,?,?,?,?,?) ON CONFLICT(key, b) DO UPDATE SET n = excluded.n, lost = excluded.lost, ms = excluded.ms, "
+                       "max = excluded.max WHERE excluded.n >= lat.n", [(*k, *x) for k, x in rows.items()])
+        db.execute("DELETE FROM lat WHERE b < ?", ((now - HIST_DAYS * 86400) // LH_STEP,))
+        db.execute("DELETE FROM span WHERE e < ?", (now - HIST_DAYS * 86400,))
+
+
+def lh_get(query):
+    """GET /linehist?days=1|7|30 -> lines {key: {rows: [[t, seconds known, seconds up, ms, highest, % lost]], known, up, n, longest, last: [[t, e, kind, still going]]}}"""
+    days = parse_qs(query).get("days", ["1"])[0]
+    days = int(days) if days in ("1", "7", "30") else 1
+    step, now, res = {1: 300, 7: 1800, 30: 7200}[days], int(time.time()), {}
+    start = (now // step + 1) * step - days * 86400
+    with hist_db() as db:
+        for key in [*LINES.values(), "tun"]:
+            rows = {b * step: [0, 0, ms // (n - lost) if n > lost else None, top or None, round(100 * lost / n)] for b, n, lost, ms, top in
+                    db.execute("SELECT b * ? / ?, sum(n), sum(lost), sum(ms), max(max) FROM lat WHERE key = ? AND b >= ? AND b <= ? GROUP BY 1",
+                               (LH_STEP, step, key, start // LH_STEP, now // LH_STEP))}
+            spans = [list(r) for r in db.execute("SELECT t, e, state FROM span WHERE key = ? AND e >= ? AND t <= ? ORDER BY t", (key, start, now))]
+            outs, prev = [], None
+            for t, e, st in spans:
+                for b in range(max(t, start) // step * step, e + 1, step):
+                    s = max(0, min(e, b + step) - max(t, b, start))
+                    x = rows.setdefault(b, [0, 0, None, None, None]) if s else [0, 0]
+                    x[0] += s
+                    x[1] += s if st == "up" else 0
+                if st != "up":
+                    if prev and prev[2] != "up" and t - prev[1] <= LH_GAP:   # another kind of the same outage: the worst one names it
+                        outs[-1][1:3] = e, max(outs[-1][2], st, key=("noext", "noweb", "down").index)
+                    else:
+                        outs.append([t, e, st, False])
+                prev = [t, e, st]
+            if prev and prev[2] != "up" and now - prev[1] <= 2 * LH_STEP:
+                outs[-1][3] = True
+            res[key] = {"rows": [[t, *rows[t]] for t in sorted(rows)], "known": sum(x[0] for x in rows.values()), "up": sum(x[1] for x in rows.values()),
+                        "n": len(outs), "longest": max((o[1] - o[0] for o in outs), default=0), "last": outs[:-31:-1]}
+    return {"ok": True, "now": now, "days": days, "step": step, "lines": res}
+
+
+def line_ping(dev, ips, n):
+    ps = [subprocess.Popen(["ping", "-q", "-n", "-s", "8", "-c", str(n), "-W", "1", "-I", dev, ip], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for ip in ips]
+    return any([p.wait() == 0 for p in ps])
+
+
+def line_check(lid, w):
+    """One look at a line. A network that never answered ping cannot be judged this way: its line counts as good."""
+    try:
+        n, dev, w["at"] = line_n(lid), line_dev(lid), (w["at"] + 1) % len(CHECK_IPS)
+        t = time.monotonic()
+        ok = line_ping(dev, CHECK_IPS[w["at"]:][:1], 1) or line_ping(dev, CHECK_IPS, 2) or CTRL["rx"].get(n, -1e9) >= t
+        now, was = time.monotonic(), w["dead"]
+        w["seen"] |= ok
+        w["dead"] = w["seen"] and not ok
+        if w["dead"] and not was:
+            good = now - w["since"] - line_hold(w)            # how long it was trusted after its last trouble
+            w["times"] = 1 if good >= LINE_CALM else min(w["times"] * 2, 1024) if good >= 0 else w["times"]
+        elif was and ok:
+            w["since"] = now
+        if w["dead"] != was:
+            CTRL["wake"].set()
+    finally:
+        w["run"] = False
+
+
+def line_hold(w):
+    return min(FO["stable"] * w["times"], max(FO["stable"], FO["stable_max"])) if w["since"] > 0 else 0
+
+
+def lines_watch(now):
+    """Start the looks that are due: the preferred line every 3 s, a dead one every 5 s, the others every minute, or 10 s when nobody else watches them."""
+    if len(LINES) < 2:
+        return                                # nothing to choose
+    for lid in LINES.values():
+        w = LW.setdefault(lid, {"dead": False, "seen": False, "since": -1e9, "times": 1, "at": 0, "t": -1e9, "run": False})
+        if not w["run"] and now - w["t"] >= (3 if lid == CTRL["lead"] else 5 if w["dead"] else 60 if fo_fresh() else 10):
+            w.update(run=True, t=now)
+            bg(line_check, lid, w)
+
+
+def line_wait(lid):
+    """Seconds until a line that was in trouble is trusted again."""
+    now = time.monotonic()
+    if fo_fresh() and lid in FO["state"]:
+        return 0 if lid == FO["active"] or lid not in FO["wait"] else max(1, int(FO["wait"][lid] - (now - FO["t"])))
+    w = LW.get(lid)
+    return max(0, int(w["since"] + line_hold(w) - now)) if w else 0
+
+
+def line_state(lid):
+    """up | noext | noweb | down: our own look, then the router's."""
+    if LW.get(lid, {}).get("dead"):
+        return "down"
+    return FO["state"].get(lid, "up") if fo_fresh() else "up"
+
+
+def usable(lid):
+    """May a tunnel that is not bound to this line use it now?"""
+    if len(LINES) < 2:
+        return True
+    if fo_fresh() and lid == FO["active"]:    # the best the router has
+        return not LW.get(lid, {}).get("dead")
+    return line_state(lid) == "up" and line_wait(lid) == 0
+
+
+def line_fa(lid):
+    s = line_state(lid)
+    return {"down": "قطع است", "noext": "اینترنت خارجی ندارد", "noweb": "وب باز نمی‌شود"}.get(s) or ("هنوز پایدار نیست" if line_wait(lid) else "")
+
+
+def modems_state():
+    return {"router": fo_fresh(), "lines": {l: {"state": line_state(l), "wait": line_wait(l), "use": usable(l)} for l in LINES.values()}}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Health of the nodes. A request through the inbound "probe" of the running xray leaves by the outbound whose tag is the user name, about 3 KB
+# each. How often (due_s): the node in use rarely while answers come through it anyway, a better one every minute, the rest of the
+# preferred line every 5 minutes, another line every 30 minutes and a line that is set aside never. Requests without any answer
+# (silent()) or a failed probe of a node in use start check(): two sites, both silent for CHECK_S = dead.
+# A config built before there was that inbound: the observatory's word, as before.
+# ---------------------------------------------------------------------------------------------------------------
+CALM_S, SILENT_S, CHECK_S = 120, 2, 4
+PROBE_HOSTS = ("www.gstatic.com", "cp.cloudflare.com")
+ND = {}                                       # outbound tag -> {ok, ms, t: last sign of life or probe, p: last probe, since: last recovery, n: failures in a row,
+                                              # cool: no suspicion before, back: the last length of that, run: being asked}
+
+
+def xconf():
+    """What the watcher needs of the xray config: {probe: port or None, outs: {tag: (address, port, card)}, lan: names of the LAN nodes}."""
+    def make(c):
+        outs = {}
+        for o in c.get("outbounds", []):
+            t = o.get("tag", "")
+            if re.match(r"(e\d|c-[^|]+)\|", t):
+                s = o.get("settings", {})
+                outs[t] = (str(s.get("address", "")), s.get("port"), ((o.get("streamSettings") or {}).get("sockopt") or {}).get("interface"))
+        return {"probe": next((i["port"] for i in c.get("inbounds", []) if i.get("tag") == "probe"), None), "outs": outs,
+                "lan": {t.split("|", 1)[1] for t, (a, _, dev) in outs.items() if dev and is_lan_ip(a)}}
+    return cached(X + "/config.json", {"probe": None, "outs": {}, "lan": set()}, make)
+
+
+def metrics():
     try:
         with urllib.request.urlopen(METRICS, timeout=4) as r:
-            return json.load(r).get("observatory", {})
+            return json.load(r)
     except Exception:
         return None
+
+
+def nd(tag):
+    return ND.setdefault(tag, {"ok": None, "ms": None, "t": -1e9, "p": -1e9, "since": -1e9, "n": 0, "cool": -1e9, "back": 5, "run": False})
+
+
+def tag_line(tag, conf):
+    """Line id of an outbound, None = bound to no modem of this server (a chain, a node of the LAN)."""
+    return None if tag[0] != "e" or tag.split("|", 1)[1] in conf["lan"] else LINES.get(tag[1])
+
+
+def observatory(data=None):
+    """{outbound tag: {alive, delay}} without the lines that are set aside; None = xray does not answer."""
+    data = data or metrics()
+    if data is None:
+        return None
+    conf = xconf()
+    if not conf["probe"]:
+        return data.get("observatory", {})
+    use = {l: usable(l) for l in LINES.values()}
+    return {t: {"alive": bool(nd(t)["ok"]), "delay": nd(t)["ms"]} for t in conf["outs"] if use.get(tag_line(t, conf), True)}
+
+
+def probe(tag, host, timeout, port):
+    """Milliseconds of one request through one outbound; None = no answer, -1 = xray itself does not answer."""
+    up = False
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+            u, h = tag.encode(), host.encode()
+            s.sendall(b"\5\1\2")
+            s.recv(2)
+            s.sendall(b"\1" + bytes([len(u)]) + u + b"\5probe")
+            if s.recv(2)[1:] != b"\0":
+                return -1                     # not in this config (any more)
+            s.sendall(b"\5\1\0\3" + bytes([len(h)]) + h + b"\0\x50")
+            s.recv(10)
+            up, t = True, time.monotonic()
+            s.sendall(b"GET /generate_204 HTTP/1.1\r\nHost: " + h + b"\r\nConnection: close\r\n\r\n")
+            if re.match(rb"HTTP/1\.\d 204", s.recv(64)):
+                return max(1, round((time.monotonic() - t) * 1000))
+    except OSError:
+        if not up:
+            return -1
+    return None
+
+
+def mark(tag, ms):
+    d, now = nd(tag), time.monotonic()
+    if ms == -1:
+        return
+    was = d["ok"]
+    if ms and was is False:
+        d["since"] = now
+    d.update(ok=bool(ms), ms=ms, t=now, p=now, n=0 if ms else d["n"] + 1)
+    if was != d["ok"]:
+        CTRL["wake"].set()
+
+
+def ask(tag, port, limit=5):
+    """The regular probe. A node in use is not given up for one lost answer."""
+    d = nd(tag)
+    try:
+        ms = probe(tag, PROBE_HOSTS[0], limit, port)
+        if ms is None and d["ok"] and tag in CTRL["pin"].values():
+            return check(tag, port)
+        mark(tag, ms)
+    finally:
+        d["run"] = False
+
+
+def check(tag, port, rest=()):
+    """Is it really dead? One site, after a second the other one too; the first answer is enough. rest = the nodes that would take over: asked
+    from that second on, so that their answers are there when this one is given up."""
+    d, got, done = nd(tag), [], threading.Event()
+
+    def one(host, limit):
+        got.append(probe(tag, host, limit, port))
+        if got[-1] or len(got) == len(PROBE_HOSTS):
+            done.set()
+    try:
+        threading.Thread(target=one, args=(PROBE_HOSTS[0], CHECK_S), daemon=True).start()
+        if not done.wait(1):
+            threading.Thread(target=one, args=(PROBE_HOSTS[1], CHECK_S - 1), daemon=True).start()
+            for t in rest:
+                ask_bg(ask, t, port, CHECK_S - 1.5)
+            done.wait(CHECK_S)
+        ms = [m for m in list(got) if m is not None]
+        mark(tag, max(ms) if ms else None)
+        if d["ok"]:                           # silence of the app's own making (an upload, a long poll): look less often for a while
+            now = time.monotonic()
+            d["back"] = min(30, d["back"] * 2) if now - d["cool"] < 600 else 5
+            d["cool"] = now + d["back"]
+    finally:
+        d["run"] = False
+
+
+def ask_bg(f, tag, port, *a):
+    if port and not nd(tag)["run"]:
+        nd(tag)["run"] = True
+        bg(f, tag, port, *a)
+
+
+def traffic(data, conf, now):
+    """Bytes that came through an outbound prove its node and its line."""
+    for t, c in (data.get("stats") or {}).get("outbound", {}).items():
+        dn, d = c.get("downlink", 0), CTRL["down"]
+        if t in conf["outs"] and dn > d.get(t, dn):
+            if nd(t)["ok"]:
+                nd(t)["t"] = now
+            if tag_line(t, conf):
+                CTRL["rx"][int(t[1])] = now
+        d[t] = dn
+
+
+def silent(tid, tag, data, now):
+    """Requests go into the tunnel and nothing has come back through its node for SILENT_S."""
+    st = data.get("stats") or {}
+    up, dn = (st.get("inbound", {}).get("in-" + tid) or {}).get("uplink", 0), (st.get("outbound", {}).get(tag) or {}).get("downlink", 0)
+    f = CTRL["flow"].get(tid)
+    if not f or f["tag"] != tag or up < f["up"]:
+        CTRL["flow"][tid] = {"tag": tag, "up": up, "dn": dn, "pend": None}
+        return False
+    if dn != f["dn"]:
+        f["pend"] = None
+    elif up != f["up"] and f["pend"] is None:
+        f["pend"] = now
+    f.update(up=up, dn=dn)
+    return f["pend"] is not None and now - f["pend"] >= SILENT_S and now >= nd(tag)["cool"]
+
+
+def sockets_close(dev, dst=""):
+    """Reset the TCP connections to nodes out of one card: xray passes that on, and the apps connect again at once."""
+    subprocess.run(["ss", "-K", "-Htn", "state", "connected", "( dev = %s and ! dst %s%s )" % (dev, NET["lan"]["net"], dst)], capture_output=True, timeout=10)
+
+
+def node_close(tag, conf):
+    addr, port, dev = conf["outs"].get(tag, ("", None, None))
+    if not dev or not port or is_lan_ip(addr):
+        return                                # a chain or a UDP bridge: ends by itself
+    for ip in {a[4][0] for a in socket.getaddrinfo(addr, port, socket.AF_INET, socket.SOCK_STREAM)}:
+        sockets_close(dev, " and dst %s and dport = :%d" % (ip, port))
 
 
 def balancer_info(tid):
@@ -1396,70 +1876,166 @@ def unsure_nodes(tid, g, c, known, geo):
     return {t for t in g.get("own", []) if t not in m.get("nodes", []) and set(geo_other(known.get(t, {}), geo)) - set(ccs)} if ccs else set()
 
 
-def tunnel_groups(tid, g, manual, unsure=()):
+def tunnel_lines(g, c, lead):
+    """[(rank, n)] of the lines a tunnel may use now, the preferred one has rank 0. Bound to one line (strict_line): that one, whatever its state."""
+    first = line_n(c.get("line")) if c.get("line") in LINES.values() else line_n(lead)
+    if g.get("strict") and not g.get("both"):
+        return [(0, first)]
+    order = [first] + [int(n) for n in LINES if int(n) != first]
+    return [(i, n) for i, n in enumerate(order) if CTRL["use"].get(LINES.get(str(n)), True)] or [(0, first)]
+
+
+def tunnel_groups(tid, g, manual, lines, conf, unsure=()):
     """Ordered [(group name, [outbound tags])] of one tunnel; members in unsure come after the others on every modem."""
-    lines = g.get("lines") or [int(g.get("pri", 0))]   # preferred first, then the others in their order
     sfx = lambda i: "" if i == 0 else "_other" + (str(i) if i > 1 else "")
     auto = [("own", [t for t in g.get("own", []) if t not in unsure]), ("unsure", [t for t in g.get("own", []) if t in unsure])]
+    lan_n = next((int(n) for n, l in LINES.items() if line_dev(l) == NET["lan"]["dev"]), int(next(iter(LINES))))
+    lan_ok = not g.get("strict") or lines[0][1] == lan_n
+
+    def on(k, n, ts):   # a LAN node has an outbound on the LAN card only and does not depend on the modem
+        return ["e%d|%s" % (n, t) for t in ts if t not in conf["lan"]] + (["e%d|%s" % (lan_n, t) for t in ts if t in conf["lan"]] if k == 0 and lan_ok else [])
     if g.get("both"):
-        own = [("both", ["e%d|%s" % (l, manual) for l in lines])]
+        own = [("both", ["e%d|%s" % (n, manual) for _, n in lines])]
     elif g.get("chain"):
         own = [("manual", ["c-%s|%s" % (tid, manual)])] if manual in g.get("own", []) else []
         own += [(n, ["c-%s|%s" % (tid, t) for t in ts]) for n, ts in auto]
     else:
-        own = [("manual" + sfx(i), ["e%d|%s" % (l, manual)]) for i, l in enumerate(lines)] if manual in g.get("own", []) else []
-        own += [(n + sfx(i), ["e%d|%s" % (l, t) for t in ts]) for n, ts in auto for i, l in enumerate(lines)]
+        own = [("manual" + sfx(i), on(k, n, [manual])) for k, (i, n) in enumerate(lines)] if manual in g.get("own", []) else []
+        own += [(name + sfx(i), on(k, n, ts)) for name, ts in auto for k, (i, n) in enumerate(lines)]
     for b in g.get("backups", []):
-        own += [("backup:%s%s" % (b["id"], sfx(i)), ["e%d|%s" % (l, t) for t in b["members"]]) for i, l in enumerate(lines)]
-    return [(n, tags) for n, tags in own if tags]
+        own += [("backup:%s%s" % (b["id"], sfx(i)), on(k, n, b["members"])) for k, (i, n) in enumerate(lines)]
+    own = [(name, [t for t in tags if t in conf["outs"]]) for name, tags in own]
+    return [(name, tags) for name, tags in own if tags]
+
+
+def choose(tgroups, cur, now):
+    """(group, outbound) for a tunnel. cur, the pick until now, stays while it works, until a node of a better group has worked for CALM_S.
+    Nothing works: a node nobody has asked yet, else (None, cur)."""
+    ok = lambda t: ND.get(t, {}).get("ok")
+    asked = next((name for name, tags in tgroups if cur in tags), None) if cur and ok(cur) is None and nd(cur)["run"] else None
+    if asked and asked != "both":             # being asked right now, e.g. after a start: wait for its word
+        return asked, cur
+    at = next((i for i, (_, tags) in enumerate(tgroups) if cur in tags), None) if cur and ok(cur) else None
+    for i, (name, tags) in enumerate(tgroups):
+        if i == at and name != "both":
+            return name, cur
+        live = [t for t in tags if ok(t) and (at is None or t == cur or now - nd(t)["since"] >= CALM_S)]
+        if name == "both" and live:           # no pin while every modem answers
+            return ("both", None) if len(live) == len(LINES) else ("one", cur if cur in live else live[0])
+        if live:
+            return name, min(live, key=lambda t: nd(t)["ms"] or 99999)
+    new = [("one" if name == "both" else name, t) for name, tags in tgroups for t in tags if ok(t) is None]
+    known = [t for _, tags in tgroups for t in tags]
+    return next((x for x in new if x[1] == cur), new[0] if new else None) or (None, cur if cur in known else known[0] if known else None)
+
+
+def due_s(tid, tgroups, name, tag, lead):
+    """[(outbound, seconds between two probes)] of one tunnel."""
+    used, at = (NMEM["used"] or [None, None])[1], [n for n, _ in tgroups].index(name) if name in dict(tgroups) else None
+    for i, (n, tags) in enumerate(tgroups):
+        for t in tags:
+            if name is None:                  # nothing works: look for the first sign of life
+                s = 15 if nd(t)["n"] < 20 else 60
+            elif t == tag or name in ("both", "one") and n == "both":
+                s = 60 if used is None or tid in used else 120
+            elif at is not None and i < at:
+                s = 60
+            else:
+                s = 300 if t[1] == str(line_n(lead)) or t[0] == "c" else 1800
+            yield t, 20 if nd(t)["n"] in (1, 2) else s
 
 
 def watch_once():
-    groups = load(X + "/groups.json", None)
-    obs = observatory()
-    if groups is None or obs is None:
+    groups, data = cached(X + "/groups.json"), metrics()
+    if groups is None or data is None:
+        CTRL["recheck"] = True                # a restarted xray has no pins
         return
-    cfg, known, geo = tunnels_cfg(), load(S + "/countries.json", {}), load(GEO, {})
+    now, conf, cfg, lead, use0 = time.monotonic(), xconf(), cached(E + "/tunnels.json", {}), prefer_get(), CTRL["use"]
+    known, geo = cached(S + "/countries.json", {}), cached(GEO, {})
+    moved = CTRL["lead"] not in (None, lead)
+    CTRL.update(use={l: usable(l) for l in LINES.values()}, lead=lead)
+    lines_watch(now)
+    if conf["probe"]:
+        traffic(data, conf, now)
+        for t in conf["outs"]:                # a line that is trusted again, or preferred from now on, starts without old faults
+            l, d = tag_line(t, conf), nd(t)
+            if l and CTRL["use"].get(l) and (not use0.get(l, True) or moved and l == lead):
+                d.update(since=-1e9, ok=d["ok"] or None, p=-1e9, t=-1e9, n=0)
+    else:
+        for t, o in data.get("observatory", {}).items():
+            if bool(o.get("alive")) != bool(nd(t)["ok"]) or nd(t)["ms"] != o.get("delay"):
+                mark(t, (o.get("delay") or 1) if o.get("alive") else None)
+    if moved:
+        ctrl_event("", "مودم تونل‌ها: %s%s" % (line_name(line_n(lead)), " (همراه مودم فعال روتر)" if prefer_raw() == "router" else ""))
+    obs = observatory(data)
+    full = CTRL["recheck"] or now - CTRL["full"] >= WATCH_S
+    if full:
+        CTRL.update(recheck=False, full=now)
+    due, dead = {}, set()
     for tid, g in groups.items():
-        manual = (cfg.get(tid) or {}).get("manual")
-        if (cfg.get(tid) or {}).get("off"):   # out of service: drop the pin once, then leave it alone
+        c = cfg.get(tid) or {}
+        manual = c.get("manual")
+        if c.get("off"):                      # out of service: drop the pin once, then leave it alone
             if not CTRL["state"].get(tid, {}).get("off"):
                 bo(tid, None)
             CTRL["state"][tid] = {"group": None, "tag": None, "manual_dead": False, "off": True}
+            CTRL["pin"].pop(tid, None)
             continue
-        info = balancer_info(tid)
-        if info is None:                      # no balancer (no members: the inbound goes to block) or xray down
-            CTRL["state"][tid] = {"group": None, "tag": None, "manual_dead": bool(manual)}
-            continue
-        over, auto = info
+        if full or tid not in CTRL["pin"]:
+            info = balancer_info(tid)
+            if info is None:                  # no balancer (no members: the inbound goes to block) or xray down
+                CTRL["state"][tid] = {"group": None, "tag": None, "manual_dead": bool(manual)}
+                CTRL["pin"].pop(tid, None)
+                continue
+            CTRL["pin"][tid], auto = info
+        else:
+            auto = None
+        over = CTRL["pin"][tid]
         # keep the current pick (the pin, else what leastLoad uses now: no switch when the watcher starts);
         # after a manual change pick the best again
-        sticky = (over or auto) if tid not in CTRL["repick"] else None
+        cur = (over or auto) if tid not in CTRL["repick"] else None
         CTRL["repick"].discard(tid)
-        alive = lambda t: bool(obs.get(t, {}).get("alive"))
-        want, gname = None, None
-        tgroups = tunnel_groups(tid, g, manual, unsure_nodes(tid, g, cfg.get(tid) or {}, known, geo))
-        for name, tags in tgroups:
-            live = [t for t in tags if alive(t)]
-            if live:
-                gname = name
-                want = sticky if sticky in live else min(live, key=lambda t: obs[t].get("delay") or 99999)
-                if name == "both":            # no pin while every modem answers
-                    gname, want = ("both", None) if len(live) == len(tags) else ("one", live[0])
-                break
+        tgroups = tunnel_groups(tid, g, manual, tunnel_lines(g, c, lead), conf, unsure_nodes(tid, g, c, known, geo))
+        gname, want = choose(tgroups, cur, now)
         if want != over:
             if bo(tid, want):
-                old = CTRL["state"].get(tid, {}).get("group")
-                if old != gname and old is not None:
-                    why = switch_reason(obs, tgroups, old, gname)
-                    ctrl_event(tid, "%s → %s%s" % (group_fa(old), group_fa(gname),
-                                                   " · " + why if why else ""))
+                CTRL["pin"][tid] = want
+                if want and nd(want)["t"] < now - 5:
+                    nd(want)["quiet"] = True  # its last word is old: ask it now
+                if over and nd(over)["ok"] is False:
+                    dead.add(over)
+            else:
+                CTRL["recheck"] = True
+        old = CTRL["state"].get(tid, {}).get("group")
+        if old != gname and old is not None:
+            why = switch_reason(obs, tgroups, old, gname, over, want)
+            ctrl_event(tid, "%s → %s%s" % (group_fa(old), group_fa(gname), " · " + why if why else ""))
+        if want and conf["probe"] and silent(tid, want, data, now):
+            nd(want)["quiet"] = True
+        for t, s in due_s(tid, tgroups, gname, want, lead):
+            due[t] = min(s, due.get(t, s))
         CTRL["state"][tid] = {"group": gname, "tag": want or auto, "manual_dead": bool(manual) and not (gname or "").startswith(("manual", "both", "one")),
                               "t": int(time.time())}
+    CTRL["t"] = time.time()
+    pins = set(CTRL["pin"].values())
+    for t, s in due.items():
+        d = nd(t)
+        if d.pop("quiet", False):
+            rest = sorted((x for x in due if x not in pins and now - nd(x)["p"] > SILENT_S), key=lambda x: nd(x)["ms"] or 99999)
+            ask_bg(check, t, conf["probe"], [x for x in rest if x[:2] == t[:2]][:4] + [x for x in rest if x[:2] != t[:2]][:4])
+        elif now - (d["t"] if t in pins else d["p"]) >= s or now - d["p"] >= max(s, 180):
+            ask_bg(ask, t, conf["probe"])
+    for l, u in CTRL["use"].items():          # after the switch: what still hangs on a line that has failed
+        if use0.get(l) and not u and line_state(l) != "up":
+            bg(sockets_close, line_dev(l))
+    for t in dead:
+        if CTRL["use"].get(tag_line(t, conf), True):
+            bg(node_close, t, conf)
 
 
 def watcher():
     while True:
+        CTRL["wake"].clear()                  # before looking: what comes meanwhile is seen in the next round
         try:
             with CTRL["lock"]:
                 watch_once()
@@ -1469,8 +2045,7 @@ def watcher():
             hist_sample()
         except Exception as e:
             print("history: %s" % e, file=sys.stderr)
-        CTRL["wake"].wait(WATCH_S)
-        CTRL["wake"].clear()
+        CTRL["wake"].wait(TICK_S)
 
 
 def run_build(mode="--build"):
@@ -1481,10 +2056,8 @@ def run_build(mode="--build"):
         p = subprocess.run([UPDATE, mode], capture_output=True, text=True, timeout=150, env=env)
     except Exception as e:
         return False, str(e)
-    CTRL["wake"].set()                        # new balancers have no pins: the watcher sets them again now
-    if "xray restarted" in p.stdout:
-        time.sleep(2)                         # let the API of the restarted xray come up, then pin again
-        CTRL["wake"].set()
+    CTRL["recheck"] = True                    # new balancers have no pins: the watcher sets them again now
+    CTRL["wake"].set()
     return p.returncode == 0, (p.stdout + p.stderr)[-300:]
 
 
@@ -1710,18 +2283,19 @@ def tunnel_edit(action, b):
 
 # ---------------------------------------------------------------------------------------------------------------
 # Router link (step 3): the panel drives nuctun on OpenWrt through its CGI with the router token
-# (/etc/mihomo/router.token, 600). GET /router/status|lists|route_test|geo, POST /router/<change> (whitelist below).
+# (/etc/mihomo/router.token, 600), over HTTPS with the router's own certificate (/etc/mihomo/router.crt, its only trust anchor). GET /router/status|lists|route_test|geo, POST /router/<change> (whitelist below).
 # router_sync() sends every tunnel (socks endpoint + login) to nuctun's v2_sync after each tunnel change, so the router
 # reads its V2ray exits from /etc/nuctun/v2tunnels.json instead of the old uci passwall2.mh_* nodes.
 # ---------------------------------------------------------------------------------------------------------------
-ROUTER_URL = os.environ.get("V2_ROUTER_URL", "http://%s/cgi-bin/nuctun")   # %s = router of net.json
+ROUTER_URL = os.environ.get("V2_ROUTER_URL", "%s/cgi-bin/nuctun")   # %s = scheme and address of the router
+ROUTER_TLS = int(os.environ.get("V2_ROUTER_TLS", "8781"))              # HTTPS port of the router's API (install-nucpanel.sh)
 ROUTER_GET = ("status", "lists", "route_test", "geo", "paths", "probe", "probe_all", "dns_test")
 ROUTER_POST = ("set_tunnel", "set_list_dest", "list_save", "list_delete", "list_move", "set_modem", "set_proxy_line", "geo_source", "geo_update",
                "start", "stop", "restart", "dns_save")
 # Second proxy: /rpanel/<action> -> the nucpanel CGI of the router (kill switch, modems, snapshot), same token.
-RPANEL_URL = os.environ.get("V2_RPANEL_URL", "http://%s/cgi-bin/nucpanel")
-RPANEL_GET = ("lines", "killswitch", "events", "ipv6", "traffic")
-RPANEL_POST = ("iface_save", "iface_delete", "iface_confirm", "killswitch", "ipv6", "killswitch_save", "killswitch_delete", "snapshot")
+RPANEL_URL = os.environ.get("V2_RPANEL_URL", "%s/cgi-bin/nucpanel")
+RPANEL_GET = ("lines", "failover", "killswitch", "events", "ipv6", "traffic")
+RPANEL_POST = ("failover", "iface_save", "iface_delete", "iface_confirm", "killswitch", "ipv6", "killswitch_save", "killswitch_delete", "snapshot")
 BODY_ACTIONS = ("list_save", "dns_save", "killswitch_save")   # POSTs whose JSON body is passed on
 QS_RE = re.compile(r"^[A-Za-z0-9_.,:=&%+-]{0,1200}$")
 
@@ -1730,21 +2304,23 @@ def qs_ok(qs):   # "a" is the action: never from the client (both CGIs keep the 
     return bool(QS_RE.match(qs)) and "a" not in parse_qs(qs, keep_blank_values=True)
 
 
-def router_call(action, qs="", body=None, timeout=60, post=None, base=None, to=None):   # to: (address, token) of a router not saved yet
+def router_call(action, qs="", body=None, timeout=60, post=None, base=None, to=None):   # to: (address, token, certificate or None) instead of the saved ones
     if not to and not NET.get("router"):
         return 503, {"ok": False, "error": "no router connected"}
     try:
-        addr, tok = to or (NET["router"], open(E + "/router.token").read().strip())
+        addr, tok, crt = to or (NET["router"], open(ROUTER_TOKEN).read().strip(), router_crt())
     except OSError:
         return 503, {"ok": False, "error": "router.token missing on the tunnel server"}
-    url = "%s?%sa=%s" % ((base or ROUTER_URL).replace("%s", addr), (qs + "&") if qs else "", action)
+    if not crt and os.path.exists(HTTPS_ONLY):
+        return 503, {"ok": False, "error": "no certificate of the router: connect it again with its TOKEN"}
+    url = "%s?%sa=%s" % ((base or ROUTER_URL).replace("%s", "https://%s:%d" % (addr, ROUTER_TLS) if crt else "http://" + addr), (qs + "&") if qs else "", action)
     if post is None:
         post = action in ROUTER_POST or action == "v2_sync"
     data = json.dumps(body).encode() if body is not None else (b"" if post else None)
     req = urllib.request.Request(url, data=data, headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
                                  method="POST" if data is not None else "GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout, context=pinned(crt) if crt else None) as r:
             return r.status, json.load(r)
     except urllib.error.HTTPError as e:
         try:
@@ -1916,12 +2492,29 @@ def router_lines():
     return r if code != 200 else router_call("lines_save", body={"lines": ls}, timeout=60, post=True, base=RPANEL_URL)[1]
 
 
+def panel_link(token, **kw):
+    """Tell the router where this server is. newtoken=: the router's own token becomes this one, and the one of this call stays good too."""
+    return router_call("v2ray_link", body={"address": BIND[0], "port": BIND[1], "token": token, "ca": open(TLS_DIR + "/ca.crt").read(), **kw}, post=True, base=RPANEL_URL)
+
+
 def router_link(b):
-    """POST /routerlink {address, token}: connect a router prepared with install-nucpanel.sh. The token is tried first; then both
-    sides know each other: router.token and net.json here, address and token of this server there, and the lines and tunnels are sent."""
-    to = str(b.get("address", "")).strip(), str(b.get("token", "")).strip()
-    if not netcfg._valid(netcfg.ipaddress.IPv4Address, to[0]) or not re.match(r"^[A-Za-z0-9_-]{16,128}$", to[1]):
+    """POST /routerlink {address, token}: connect a router prepared with install-nucpanel.sh. Its TOKEN is "<token>.<sha256 of its
+    certificate>"; it is tried first. Then both sides know each other: router.token, router.crt and net.json here, address, token and
+    CA of this server there, and the lines and tunnels are sent."""
+    addr, m = str(b.get("address") or NET.get("router") or "").strip(), re.match(r"^([A-Za-z0-9_-]{16,128})(?:\.([0-9a-f]{64}))?$", str(b.get("token", "")).strip())
+    if not netcfg._valid(netcfg.ipaddress.IPv4Address, addr) or not m:
         return 400, {"ok": False, "error": "آدرس روتر و کد اتصال (خط TOKEN نصب‌کننده روتر) لازم است"}
+    if not m[2] and os.path.exists(HTTPS_ONLY):
+        return 400, {"ok": False, "error": "این کد قدیمی است؛ نصب‌کننده تازه را روی روتر اجرا کنید و کد تازه را وارد کنید"}
+    crt = None
+    if m[2]:
+        try:
+            crt = ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate((addr, ROUTER_TLS), timeout=10))
+        except (OSError, ValueError) as e:
+            return 502, {"ok": False, "error": "روتر روی HTTPS پاسخ نداد: %s" % e}
+        if hashlib.sha256(crt).hexdigest() != m[2]:
+            return 502, {"ok": False, "error": "گواهی این آدرس با کد اتصال نمی‌خواند؛ شاید دستگاه دیگری به جای روتر پاسخ می‌دهد"}
+    to = addr, m[1], crt
     code, r = router_call("lines", timeout=15, post=False, base=RPANEL_URL, to=to)
     if code != 200:
         return 502, {"ok": False, "error": "کد اتصال نادرست است" if code == 403 else "روتر پاسخ نداد یا نصب‌کننده روی آن اجرا نشده است: " + r.get("error", "")}
@@ -1933,10 +2526,11 @@ def router_link(b):
         if not l.get("iface") and same and same[0] not in [x.get("iface") for x in lines]:
             l["iface"] = same[0]
     with FILE_LOCK:
-        with open(os.open(E + "/router.token", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            print(to[1], file=f)
-        lines_apply({**NET, "router": to[0], "lines": lines}, False)
-    for what, (code, r) in (("نشانی پنل", router_call("v2ray_link", body={"address": BIND[0], "port": BIND[1], "token": TOKEN}, post=True, base=RPANEL_URL)),
+        if crt:
+            save_private(ROUTER_CRT, crt)
+        save_private(ROUTER_TOKEN, to[1])
+        lines_apply({**NET, "router": addr, "lines": lines}, False)
+    for what, (code, r) in (("نشانی پنل", panel_link(TOKENS[0])),
                             ("مودم‌ها", (200, router_lines())), ("تونل‌ها", router_sync())):
         if code != 200 or not r.get("ok"):
             return 502, {"ok": False, "error": "روتر وصل شد، ولی فرستادن %s ناموفق بود: %s" % (what, r.get("error", ""))}
@@ -2175,14 +2769,6 @@ def setup_done():
     return 200, {"ok": True}
 
 
-def prefer_get():
-    try:
-        v = open(E + "/prefer").read().strip()
-    except OSError:
-        v = ""
-    return v if v in LINES.values() else next(iter(LINES.values()))
-
-
 def backup():
     rt = None   # no router connected: the file has no router part, and restore leaves the router out
     if NET.get("router"):
@@ -2190,7 +2776,7 @@ def backup():
         if code != 200:
             return code, {"ok": False, "error": "router lists: %s" % r.get("error")}
         rt = {"tunnel": r.get("tunnel") or "", "lists": r.get("lists") or [], "dns": r.get("dns") or {}}
-    b = {"kind": BK_KIND, "version": 1, "t": int(time.time()), "prefer": prefer_get(), "hide": hide_get(), "srvtests": load(SRVTESTS, []),
+    b = {"kind": BK_KIND, "version": 1, "t": int(time.time()), "prefer": prefer_raw() or prefer_get(), "hide": hide_get(), "srvtests": load(SRVTESTS, []),
          "router": rt}
     for k, f, t in BK_FILES:
         b[k] = load(E + "/" + f, t())
@@ -2205,7 +2791,7 @@ def bk_errors(b):
     r = b.get("router", "")
     if r is not None and not (isinstance(r, dict) and isinstance(r.get("lists"), list) and isinstance(r.get("dns"), dict) and isinstance(r.get("tunnel"), str)):
         err.append("router: missing or wrong type")
-    if b.get("prefer") not in LINES.values():
+    if b.get("prefer") not in ("router", *LINES.values()):
         err.append("prefer: no such line here")
     if not isinstance(b.get("hide", []), list) or any(k not in HIDE_KEYS for k in b.get("hide", [])):   # not in older files
         err.append("hide: unknown part of the panel")
@@ -2347,6 +2933,471 @@ def restore(b, apply):
         RESTORE_LOCK.release()
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Alerts on the phone through a bot (Bale straight out of every line, Telegram through a tunnel that works), forecast of the
+# end of a package, and abnormal use of a device. Nothing runs and nothing is read before the first save in the panel.
+# GET /notify, POST /notify (settings), /notify/test {bot}, /notify/chats {bot}, GET /quota. The tokens go in, never out.
+# ---------------------------------------------------------------------------------------------------------------
+NOTIFY = E + "/notify.json"                   # settings with the tokens, mode 600; not in the backup file
+NSTATE = S + "/notify-state.json"             # what is open, told and waiting: survives a restart
+BOTS = {"bale": ("بله", "https://tapi.bale.ai"), "telegram": ("تلگرام", "https://api.telegram.org")}
+NDEF = {"bots": {}, "off": [], "quiet": [], "hold": 2, "max": 6, "low_gb": 5, "low_days": 3, "use_times": 3, "use_gb": 5, "skip": [], "hub": {}}
+NNUM = {"hold": (1, 60), "max": (1, 60), "low_gb": (0, 1000), "low_days": (0, 60), "use_times": (1.5, 100), "use_gb": (0.1, 1000)}
+BOT_TOKEN_RE = re.compile(r"^\d{3,20}:[A-Za-z0-9_-]{10,100}$")
+CHAT_RE = re.compile(r"^(-?\d{1,20}|@\w{3,60})$")
+OK_S, GATHER_S, AFTER_S, KS_S, SLOW_S = 60, 30, 90, 3600, 600   # a return counts after OK_S; events of GATHER_S go in one message; first message AFTER_S after the way out is back
+TZ_S = 12600                                  # Tehran, as in the panel and on the router
+NS = {"open": {}, "ev": None, "ks": {}, "low": {}, "use": {}, "bots": {}}
+NLOCK = threading.Lock()
+BOT = {b: {"next": 0, "err": "", "down": False, "maybe": 0} for b in BOTS}
+NMEM = {"st": None, "used": None, "used_t": 0, "ev_t": 0, "slow_t": 0, "saved": "", "quota": {}, "hub_err": ""}
+
+
+def notify_cfg():
+    return {**NDEF, **(load(NOTIFY, {}) or {})}
+
+
+def bots_on(cfg):
+    return [b for b in BOTS if (c := cfg["bots"].get(b) or {}).get("on") and c.get("token") and c.get("chat")]
+
+
+def notify_get():
+    cfg = notify_cfg()
+    with NLOCK:
+        wait = {b: len(q["q"]) for b, q in NS["bots"].items()}
+    return {**cfg, "ok": True, "set": os.path.exists(NOTIFY),
+            "bots": {b: {"on": False, "chat": "", **(cfg["bots"].get(b) or {}), "token": bool((cfg["bots"].get(b) or {}).get("token")), "err": BOT[b]["err"], "wait": wait.get(b, 0)} for b in BOTS}}
+
+
+def notify_save(b):
+    """Only the keys that are sent change. A missing or empty token keeps the saved one, null deletes it."""
+    fail = lambda t: (400, {"ok": False, "error": t})
+    with FILE_LOCK:
+        cfg = notify_cfg()
+        for k in b.keys() & NNUM.keys():
+            lo, hi = NNUM[k]
+            if isinstance(b[k], bool) or not isinstance(b[k], (int, float)) or not lo <= b[k] <= hi:
+                return fail("%s: %s تا %s" % (k, lo, hi))
+            cfg[k] = b[k]
+        for k in ("off", "skip"):
+            if k in b:
+                if not isinstance(b[k], list) or len(b[k]) > 50 or not all(isinstance(x, str) and len(x) < 80 for x in b[k]):
+                    return fail(k + ": bad list")
+                cfg[k] = b[k]
+        if "quiet" in b:
+            if b["quiet"] and not (isinstance(b["quiet"], list) and len(b["quiet"]) == 2 and all(re.match(r"^([01]\d|2[0-3]):[0-5]\d$", str(x)) for x in b["quiet"])):
+                return fail("ساعت سکوت: مثل 23:00 تا 07:00")
+            cfg["quiet"] = b["quiet"] or []
+        bots = {k: dict(v) for k, v in cfg["bots"].items()}
+        for n, new in (b.get("bots") or {}).items():
+            if n not in BOTS or not isinstance(new, dict):
+                return fail("bots: " + "|".join(BOTS))
+            c = bots.setdefault(n, {"on": False, "token": "", "chat": ""})
+            if "token" in new and (new["token"] or new["token"] is None):
+                c["token"] = str(new["token"] or "").strip()
+            c["chat"], c["on"] = str(new.get("chat", c["chat"])).strip(), bool(new.get("on", c["on"]))
+            if c["token"] and not BOT_TOKEN_RE.match(c["token"]):
+                return fail("توکن ربات %s درست نیست (عدد، دونقطه، حروف)" % BOTS[n][0])
+            if c["chat"] and not CHAT_RE.match(c["chat"]):
+                return fail("شناسه چت %s باید عدد باشد" % BOTS[n][0])
+            if c["on"] and not (c["token"] and c["chat"]):
+                return fail("برای روشن کردن %s توکن و شناسه چت لازم است" % BOTS[n][0])
+        cfg["bots"] = bots
+        save_json(NOTIFY, cfg)
+    with NLOCK:
+        for n in BOTS:
+            BOT[n].update(next=0, err="", maybe=0)
+            if n not in bots_on(cfg):
+                NS["bots"].pop(n, None)
+    NMEM["slow_t"] = 0
+    return 200, notify_get()
+
+
+def bot_call(bot, method, body, tok):
+    """-> ("ok", result) | ("wait", seconds) | ("bad", text: token or chat id) | ("net", text) | ("maybe", text: sent, but the answer was lost).
+    curl gets everything on stdin: a token in its arguments would show in ps."""
+    if bot == "telegram":
+        acc, ports = load(E + "/listeners.json", {}), load(E + "/ports.json", {})
+        ways = [[], []]   # the tunnels on their own nodes first
+        for t, st in list(CTRL["state"].items()):
+            if st.get("group") and t in acc and t in ports:
+                ways[st["group"].startswith("backup:")].append("proxy = %s\n" % json.dumps("socks5h://%s:%s@%s:%d" % (acc[t]["user"], acc[t]["pass"], BIND[0], ports[t]), ensure_ascii=False))
+        ways, err = (ways[0] + ways[1])[:3], "هیچ تونلی کار نمی‌کند"
+    else:
+        ways, err = ["interface = %s\n" % json.dumps(line_dev(l)) for l in sorted(LINES.values(), key=lambda l: l != prefer_get())], "مودمی نیست"
+    conf = 'url = "%s/bot%s/%s"\nheader = "Content-Type: application/json"\ndata = %s\n' % (BOTS[bot][1], tok, method, json.dumps(json.dumps(body)))
+    for way in ways:
+        try:
+            p = subprocess.run(["curl", "-q", "-sS", "--connect-timeout", "8", "-m", "25", "--max-filesize", "4000000", "-w", "\n%{http_code} %{time_pretransfer}", "-K", "-"],
+                               input=way + conf, capture_output=True, text=True, errors="replace", timeout=40)
+            text, _, tail = p.stdout.rpartition("\n")
+            code, pre = tail.split()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            err = "curl"
+            continue
+        try:
+            r = json.loads(text)
+            r = r if isinstance(r, dict) else {}
+        except ValueError:
+            r = {}
+        if r.get("ok") is True:
+            return "ok", r.get("result")
+        why = str(r.get("description") or "").replace(tok, "…")[:120]
+        if code == "429":
+            s = (r.get("parameters") or {}).get("retry_after")
+            return "wait", s if isinstance(s, int) and 0 < s < 86400 else 60
+        if r and code in ("401", "404"):
+            return "bad", "توکن ربات %s درست نیست" % BOTS[bot][0]
+        if r and code in ("400", "403"):
+            return "bad", "ربات %s به این شناسه پیام نمی‌دهد؛ اول در گوشی ربات را باز و آغاز کنید%s" % (BOTS[bot][0], " (%s)" % why if why else "")
+        if p.returncode == 28 and float(pre) > 0 and method == "sendMessage":   # timed out after the request was out
+            return "maybe", "پاسخ %s نرسید" % BOTS[bot][0]
+        err = "%s جواب نداد (%s)" % (BOTS[bot][0], _curl_err(p.returncode, p.stderr) if code == "000" else "HTTP " + code)
+    return "net", err
+
+
+def notify_try(b, chats):
+    """POST /notify/test: one message now. POST /notify/chats: who wrote to the bot lately, to find the chat id."""
+    bot, c = b.get("bot"), notify_cfg()["bots"].get(b.get("bot")) or {}
+    if bot not in BOTS or not c.get("token") or not (chats or c.get("chat")):
+        return 400, {"ok": False, "error": "اول توکن" + ("" if chats else " و شناسه چت") + " را ذخیره کنید"}
+    st, r = bot_call(bot, "getUpdates", {"limit": 100}, c["token"]) if chats else \
+        bot_call(bot, "sendMessage", {"chat_id": c["chat"], "text": "پیام آزمایشی پنل: هشدارهای شبکه به این گفتگو می‌آید."}, c["token"])
+    if st != "ok":
+        return 502, {"ok": False, "error": "ربات گفته %s ثانیه صبر کنید" % r if st == "wait" else r}
+    if not chats:
+        BOT[bot].update(next=0, err="", down=False)
+        return 200, {"ok": True}
+    seen = {}
+    for u in r if isinstance(r, list) else []:
+        ch = ((u.get("message") or {}).get("chat") or {}) if isinstance(u, dict) else {}
+        if ch.get("id"):
+            seen[str(ch["id"])] = " ".join(str(ch[k]) for k in ("title", "first_name", "last_name", "username") if ch.get(k))[:60]
+    return 200, {"ok": True, "chats": [{"id": i, "name": n} for i, n in seen.items()]}
+
+
+def app_js():
+    with open(WEB + "/app.js", encoding="utf-8") as f:
+        return f.read()
+
+
+def ev_fa(kind, text):
+    """Persian text of a router event, from the table R_EV of app.js: one table for the panel and the alerts."""
+    names = {l["id"]: l["name"] for l in NET["lines"]}
+    for k, pat, fa in re.findall(r"^  \['(\w+)', '(.*)', '(.*)', \d\],", app_js(), re.M):
+        m = k == kind and re.search(pat.replace("\\\\", "\\"), text)
+        if m:
+            return re.sub(r"([$@])(\d)", lambda g: names.get(m[int(g[2])].lower(), m[int(g[2])]) if g[1] == "@" else m[int(g[2])], fa)
+    return kind + ": " + text
+
+
+def tun_fa(tid):
+    m = re.search(r"\b%s: '(.*?)'" % re.escape(tid.upper()), app_js().split("const CN = {", 1)[-1].split("}", 1)[0])
+    return "تونل " + ((tunnels_cfg().get(tid) or {}).get("name") or (m and m[1]) or tid)
+
+
+def dur_fa(s):
+    if s < 90:
+        return "%d ثانیه" % s
+    if s < 5400:
+        return "%d دقیقه" % round(s / 60)
+    return "%d ساعت" % round(s / 3600) if s < 172800 else "%d روز" % round(s / 86400)
+
+
+def when_fa(t, now):
+    d = int(now + TZ_S) // 86400 - int(t + TZ_S) // 86400
+    return ("" if d < 1 else "دیروز " if d == 1 else "%d روز پیش " % d) + time.strftime("%H:%M", time.gmtime(t + TZ_S))
+
+
+def item_fa(i, now):
+    """One line of a message. e = end of an outage that was over before it could be told, d = its length told with the return."""
+    if i.get("e"):
+        return "• %s · از %s تا %s (%s)" % (i["x"], when_fa(i["t"], now), when_fa(i["e"], now), dur_fa(i["e"] - i["t"]))
+    return "• %s · %s%s" % (i["x"], when_fa(i["t"], now), " (پس از %s)" % dur_fa(i["d"]) if i.get("d") else "")
+
+
+def note(cfg, now, x, key="", t=None, **kw):
+    """Put a line into the queue of every bot that is on (NLOCK is held)."""
+    for b in bots_on(cfg):
+        q = NS["bots"].setdefault(b, {"q": [], "sent": []})["q"]
+        q.append({"k": key, "t": int(t or now), "x": x, "a": int(now), **kw})
+        del q[:-100]
+
+
+def problem(cfg, now, kind, key, bad, good):
+    """One thing that can break. bad = text of its trouble now, None = fine. Told after `hold` minutes, over after OK_S without trouble, so
+    a flapping line is one outage. What a bot could not send before the end becomes one line with start and end."""
+    p = NS["open"].get(key)
+    if kind in cfg["off"]:
+        NS["open"].pop(key, None)
+    elif bad:
+        if not p:
+            p = NS["open"][key] = {"t": int(now), "n": int(now), "x": bad, "told": ""}
+        p.pop("ok", None)
+        if p["x"] != bad:
+            p.update(x=bad, n=int(now))
+        if p["told"] != bad and now - p["n"] >= cfg["hold"] * 60:
+            note(cfg, now, bad, key, p["n"] if p["told"] else p["t"])
+            p["told"] = bad
+    elif p:
+        end = p.setdefault("ok", int(now))
+        if now - end < OK_S:
+            return
+        del NS["open"][key]
+        for b in bots_on(cfg) if p["told"] else ():
+            q = NS["bots"].setdefault(b, {"q": [], "sent": []})["q"]
+            mine = [i for i in q if i["k"] == key and i["t"] >= p["t"]]
+            q[:] = [i for i in q if i not in mine]
+            whole = mine and mine[0]["t"] == p["t"]   # not even its start was sent
+            q.append({"k": "", "t": p["t"], "e": end, "x": p["told"], "a": int(now)} if whole else {"k": "", "t": end, "d": end - p["t"], "x": good, "a": int(now)})
+
+
+def router_events(last):
+    """Events after last = [id, t]. The ids start again when the router boots or its log is cleared: then the time decides."""
+    c, r = router_call("events", "since=%d" % max(last[0] - 1, 0), timeout=10, post=False, base=RPANEL_URL)
+    evs = r.get("events") or [] if c == 200 else None
+    if evs is not None and last[0] and not any(e["id"] == last[0] and e["t"] == last[1] for e in evs):
+        c, r = router_call("events", "since=0", timeout=10, post=False, base=RPANEL_URL)
+        return [e for e in r.get("events") or [] if e["t"] > last[1]] if c == 200 else None
+    return evs and [e for e in evs if e["id"] > last[0]]
+
+
+def tunnels_used():
+    """[default tunnel, all the tunnels the router uses] as ids of this server; without a router every tunnel counts."""
+    if not NET.get("router"):
+        return [None, list(CTRL["state"])]
+    if time.time() - NMEM["used_t"] > (300 if NMEM["used"] else 30):
+        NMEM["used_t"] = time.time()
+        (c1, st), (c2, ls) = router_call("status", timeout=20), router_call("lists", timeout=20)
+        if c1 == c2 == 200:
+            ids = st.get("v2") or {}
+            ccs = [st.get("tunnel")] + [l["dest"][7:] for l in ls.get("lists") or [] if str(l.get("dest")).startswith("tunnel:") and not l.get("off")]
+            NMEM["used"] = [ids.get(ccs[0]), list(dict.fromkeys(ids[c] for c in ccs if c in ids))]
+    return NMEM["used"] or [None, []]
+
+
+def notify_tick():
+    """Look once at everything that is told about. The router is asked before NLOCK is taken."""
+    cfg, now = notify_cfg(), time.time()
+    router = bool(NET.get("router"))
+    code, r = router_call("status", timeout=8, post=False, base=RPANEL_URL) if router else (0, {})
+    lost = None
+    if router and code == 200:
+        if not NMEM["st"] or NMEM["st"][0] != r.get("t"):
+            NMEM["st"] = (r.get("t"), now)
+        lost = "سرویس پایش روتر از کار افتاده" if now - NMEM["st"][1] > 120 else None   # by our own clock: the router's may be wrong after a boot
+    elif router:
+        lost = "روتر در دسترس نیست" if "unreachable" in str(r.get("error")) else "سرویس پایش روتر جواب نمی‌دهد"
+    seen = router and code == 200 and not lost
+    default, used = tunnels_used() if seen or not router else (NMEM["used"] or [None, []])
+    evs = None
+    if seen and now - NMEM["ev_t"] >= 60:
+        NMEM["ev_t"], evs = now, router_events(NS["ev"] or [0, 0])
+    fresh = now - CTRL.get("t", 0) < 60       # xray answers the watcher
+    with NLOCK:
+        if router:
+            problem(cfg, now, "router", "router", lost, "روتر دوباره در دسترس است")
+        if seen:
+            for m in r.get("modems") or []:
+                is_ = lambda s: ev_fa("modem", "%s is %s" % (m.get("line") or m.get("name"), s))
+                problem(cfg, now, "modem", "m:" + str(m.get("line")), is_(m["state"]) if m.get("state") in ("down", "noext", "noweb") else None, is_("up"))
+        problem(cfg, now, "tunnel", "xray", None if fresh or not used else "سرویس تونل‌ها (xray) جواب نمی‌دهد", "سرویس تونل‌ها (xray) برگشت")
+        for tid in used if fresh else ():
+            st = CTRL["state"].get(tid)
+            if not st or st.get("off"):
+                continue
+            g, name = st.get("group") or "", tun_fa(tid)
+            dead = not g or (tid == default and seen and r.get("tunnel_ok") is False)
+            problem(cfg, now, "tunnel", "t:" + tid, name + " جواب نمی‌دهد" if dead else "%s روی %s رفت" % (name, group_fa(g)) if g.startswith("backup:") else None, name + " برگشت")
+        if used and (seen or not router):       # no longer used while in trouble: no word about its return
+            live = {"t:" + t for t in used if not CTRL["state"].get(t, {}).get("off")} | {"m:" + str(m.get("line")) for m in r.get("modems") or []}
+            for k in [k for k in NS["open"] if k[1] == ":" and k not in live]:
+                del NS["open"][k]
+        if evs is not None:
+            for e in evs if NS["ev"] else ():
+                m = re.match(r"blocked (\d+) packets to (.+) outside the tunnel$", str(e.get("text")))
+                if e.get("kind") == "killswitch" and m and "ks" not in cfg["off"]:
+                    k = NS["ks"].setdefault(m[2], {"n": 0, "told": 0})
+                    k["n"] += int(m[1])
+            if evs or not NS["ev"]:
+                NS["ev"] = [evs[-1]["id"], evs[-1]["t"]] if evs else [0, int(now)]
+        for name, k in NS["ks"].items():        # at most one line an hour per service, with the sum
+            if k["n"] and now - k["told"] >= KS_S:
+                note(cfg, now, ev_fa("killswitch", "blocked %d packets to %s outside the tunnel" % (k["n"], name)))
+                k.update(n=0, told=int(now))
+    if now - NMEM["slow_t"] >= SLOW_S:
+        NMEM["slow_t"] = now
+        quota_tick(cfg, now)
+        if seen:
+            usage_tick(cfg, now)
+    ns_save()
+
+
+def ns_save():
+    with NLOCK:
+        s = json.dumps(NS)
+        if s != NMEM["saved"]:
+            save_json(NSTATE, NS)
+            NMEM["saved"] = s
+
+
+def is_quiet(cfg, now):
+    if not cfg["quiet"]:
+        return False
+    (a, b), t = cfg["quiet"], time.strftime("%H:%M", time.gmtime(now + TZ_S))
+    return a <= t < b if a <= b else t >= a or t < b
+
+
+def bot_step(bot):
+    """Send what waits for one bot, all of it in one message. An outage that ends right now is held back until it is over for sure."""
+    cfg, now, B = notify_cfg(), time.time(), BOT[bot]
+    if bot not in bots_on(cfg) or now < B["next"] or is_quiet(cfg, now):
+        return
+    with NLOCK:
+        st = NS["bots"].setdefault(bot, {"q": [], "sent": []})
+        items = [i for i in st["q"] if not NS["open"].get(i["k"], {}).get("ok")][:30]
+        st["sent"] = [t for t in st["sent"] if now - t < 3600]
+        if not items or now - items[0]["a"] < GATHER_S or len(st["sent"]) >= cfg["max"]:
+            return
+    c = cfg["bots"][bot]
+    if B["down"]:                               # the way out was cut: the returns must be seen before anything is told
+        res, r = bot_call(bot, "getMe", {}, c["token"])
+        if res == "ok":
+            B.update(down=False, err="", next=time.time() + AFTER_S)
+            return
+    else:
+        text = "\n".join(item_fa(i, now) for i in items)[:3900]
+        if bot == "bale":                       # Bale always reads Markdown, without a way to escape it
+            text = text.translate(str.maketrans("_*[]`", "-×()'"))
+        res, r = bot_call(bot, "sendMessage", {"chat_id": c["chat"], "text": text}, c["token"])
+    now = time.time()
+    if res == "maybe":                          # probably delivered: once more, then it counts as sent
+        B["maybe"] += 1
+    if res == "ok" or (res == "maybe" and B["maybe"] > 1):
+        B.update(maybe=0, err="", next=0)
+        with NLOCK:
+            st["q"][:] = [i for i in st["q"] if i not in items]
+            st["sent"].append(int(now))
+        ns_save()
+    elif res == "wait":
+        B.update(err="ربات گفته %d ثانیه صبر کنید" % r, next=now + r)
+    else:
+        B.update(err=r, down=B["down"] or res == "net", next=now + (600 if res == "bad" else 60 if res == "maybe" else 30))
+
+
+def notify_loop(step, *a):
+    while True:
+        try:
+            if os.path.exists(NOTIFY):
+                step(*a)
+        except Exception as e:
+            print("notify: %s" % type(e).__name__, file=sys.stderr)
+        time.sleep(WATCH_S)
+
+
+def size_mb(s):
+    m = re.search(r"(\d+(?:\.\d+)?)\s*([TGMK])", str(s).upper())
+    return float(m[1]) * {"T": 1048576, "G": 1024, "M": 1, "K": 1 / 1024}[m[2]] if m else None
+
+
+def days_to(s, now):
+    """Days until a date like 2027-03-15 or 1405/12/24, None when there is none."""
+    m = re.match(r"\s*(\d{4})[-/](\d{1,2})[-/](\d{1,2})", str(s or ""))
+    if not m:
+        return None
+    y, mo, d = map(int, m.groups())
+    if y < 1700:                                # Persian calendar -> day number, 719163 = 1970-01-01
+        y += 1595
+        n = 365 * y + y // 33 * 8 + (y % 33 + 3) // 4 + d + ((mo - 1) * 31 if mo < 7 else (mo - 7) * 30 + 186) - 356033
+    else:
+        try:
+            n = datetime.date(y, mo, d).toordinal()
+        except ValueError:
+            return None
+    return n - 719163 - int(now + TZ_S) // 86400
+
+
+def forecast(rows):
+    """Days until the volume [(t, mb, expiry)] is used up at the rate of these rows, None without two days of data. A step up is a new
+    package, a step with another expiry a package that came or went: neither is use."""
+    used = days = 0
+    for (t0, m0, e0), (t1, m1, e1) in zip(rows, rows[1:]):
+        if m1 <= m0 and e0 == e1:
+            used, days = used + m0 - m1, days + (t1 - t0) / 86400
+    left = rows[-1][1] * days / used if used > 0 and days >= 2 else None
+    return left if left is None or left <= 365 else None
+
+
+def quota_tick(cfg, now):
+    """Remaining volume of the packages -> history, forecast, and an alert once per package."""
+    src = [("s:" + s["name"], s["name"], size_mb(s["remaining"]), s["expire"], int(os.path.getmtime(S + "/sub." + s["name"] + ".json"))) for s in subs()["subscriptions"]]
+    NMEM["hub_err"] = ""
+    res = {}
+    with hist_db() as db:
+        for key, name, mb, exp, t in src:
+            if mb is not None:
+                db.execute("INSERT OR REPLACE INTO quota VALUES (?,?,?,?)", (key, t, mb, exp))
+            rows = db.execute("SELECT t, mb, exp FROM quota WHERE key = ? AND t > ? ORDER BY t", (key, now - 7 * 86400)).fetchall()
+            left = forecast(rows) if rows and now - t < 2 * 86400 else None   # an old reading tells nothing about today
+            res[key] = {"name": name, "mb": mb, "expire": exp, "t": t, "days": None if left is None else round(left), "exp_days": days_to(exp, now)}
+        db.execute("DELETE FROM quota WHERE t < ?", (now - HIST_DAYS * 86400,))
+    NMEM["quota"] = res
+    with NLOCK:
+        for key, q in res.items():
+            told, few = NS["low"].get(key), lambda d: d is not None and d <= cfg["low_days"]
+            if told and ((q["mb"] or 0) > (told[0] or 0) + 100 or q["expire"] != told[1]):   # a new package
+                told = NS["low"].pop(key) and None
+            if told:
+                told[0] = q["mb"]
+            elif "quota" not in cfg["off"] and key not in cfg["skip"] and (few(q["days"]) or few(q["exp_days"]) or (q["mb"] is not None and q["mb"] < cfg["low_gb"] * 1024)):
+                NS["low"][key] = [q["mb"], q["expire"]]
+                note(cfg, now, "بسته %s رو به پایان است: %s" % (q["name"], quota_fa(q)))
+
+
+def quota_fa(q):
+    n = q["exp_days"]
+    return "، ".join(x for x in (
+        q["mb"] is not None and "%.1f گیگ مانده" % (q["mb"] / 1024),
+        q["days"] is not None and (n is None or q["days"] <= n) and ("با این روند حدود %d روز دیگر تمام می‌شود" % q["days"] if q["days"] else "با این روند امروز تمام می‌شود"),
+        n is not None and ("اعتبارش تمام شده" if n < 0 else "امروز آخرین روز اعتبار است" if n == 0 else "%d روز از اعتبار مانده" % n)) if x)
+
+
+def quota_get():
+    skip = notify_cfg()["skip"]
+    return {"ok": True, "err": NMEM["hub_err"], "rows": [{"key": k, "alert": k not in skip, **q} for k, q in NMEM["quota"].items()]}
+
+
+def usage_tick(cfg, now):
+    """Volume of every LAN device today (Tehran day of the router) -> history; an alert once a day for a device far above its own usual day."""
+    c, r = router_call("usage", timeout=20, post=False, base=RPANEL_URL)
+    if c != 200 or not r.get("day"):
+        return
+    names, auto, macs, mb = load(DEVNAMES, {}), load(DEVAUTO, {}) or {}, {}, {}
+    hosts = [h for h in r.get("hosts") or [] if h.get("mac")]
+    for h in hosts:
+        if is_lan_ip(h["ip"]) and h["ip"] not in (NET.get("router"), BIND[0]):
+            macs[h["mac"]] = h["ip"]
+    for h in hosts:                             # every address of the device, IPv6 too
+        if h["mac"] in macs:
+            mb[h["mac"]] = mb.get(h["mac"], 0) + (h["today_rx"] + h["today_tx"]) / 1048576
+    day, usual = r["day"], {}
+    with hist_db() as db:
+        for m, v in mb.items():                 # max: the counters start again with a new month
+            db.execute("INSERT INTO usage VALUES (?,?,?) ON CONFLICT(mac, day) DO UPDATE SET mb = max(mb, excluded.mb)", (m, day, v))
+        db.execute("DELETE FROM usage WHERE day < date(?, '-30 days')", (day,))
+        for m, n, avg in db.execute("SELECT mac, count(*), avg(mb) FROM usage WHERE day < ? AND day >= date(?, '-14 days') GROUP BY mac", (day, day)):
+            if n >= 3:
+                usual[m] = avg
+    with NLOCK:
+        NS["use"] = {m: d for m, d in NS["use"].items() if d == day}
+        for m, avg in usual.items():
+            v = mb.get(m, 0)
+            if "usage" not in cfg["off"] and m not in NS["use"] and v >= cfg["use_gb"] * 1024 and v >= cfg["use_times"] * avg:
+                NS["use"][m] = day
+                ip = macs[m]
+                note(cfg, now, "مصرف امروز %s به %.1f گیگ رسید؛ روز معمولش %.1f گیگ است" % (names.get(m) or names.get(ip) or (auto.get(m) or {}).get("name") or ip, v / 1024, avg / 1024))
+
+
 HEALTH_UNITS = ("nucpanel-v2ray", "nucpanel-v2ray-api", "nucpanel-v2ray-update.timer")
 
 
@@ -2394,6 +3445,138 @@ def health():
     return res
 
 
+# Diagnostic report: GET /report, one JSON file that may be given to somebody else. It is built from the fields named here and from nothing
+# else: numbers as they are, text only when it is one of a few known words. Names become modem1, tunnel2, sub1 (a country tunnel keeps its
+# two letters), events and log lines a kind. Left out: addresses, exits, nodes, tokens, devices, alerts.
+RP_KINDS = {"uplink", "modem", "lines", "tunnel", "exit", "killswitch", "passwall", "nuctun", "mozilla", "ipv6", "primary", "snapshot", "command", "agent"}
+RP_LOG = {"history", "geo", "devauto", "ipasn", "notify", "tls", "failover"}
+RP_STATE, RP_VER = "up|noext|noweb|down", r"\d{1,4}(\.\d{1,4}){1,3}"
+
+
+def rp(d, **want):
+    """The wanted fields of d: int = a number, bool = yes or no, text = a pattern that the whole value must fit. Anything else gives None."""
+    fits = lambda v, w: isinstance(v, bool) if w is bool else type(v) in (int, float) if w is int else isinstance(v, str) and re.fullmatch(w, v, re.A)
+    return {k: d[k] if isinstance(d, dict) and fits(d.get(k), w) else None for k, w in want.items()}
+
+
+def rp_time(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)) if type(t) in (int, float) and 0 < t < 1e10 else None
+
+
+def rp_events(evs, line):
+    """Events of the router (kind, text in English)."""
+    res = []
+    for e in evs[-100:]:
+        kind, text = str(e.get("kind")), str(e.get("text"))
+        x = {"t": rp_time(e.get("t")), "kind": kind if kind in RP_KINDS else "other"}
+        if kind in ("uplink", "modem"):
+            m = re.fullmatch(r"active modem: (.+)|(.+) is (%s)" % RP_STATE, text)
+            x.update(modem=m and line.get((m[1] or m[2]).lower()), state=m and m[3])
+        elif kind == "tunnel":
+            x["state"] = "back" if "back" in text else "lost"
+        elif kind == "killswitch" and (m := re.match(r"blocked (\d{1,9}) packets ", text)):
+            x["blocked"] = int(m[1])
+        res.append(x)
+    return res
+
+
+def rp_own_events(tun):
+    """Events of the tunnels (ctrl_event, text in Persian): which tunnel went from which group to which."""
+    names = {**GROUP_NAMES, "backup": "پشتیبان ", "none": group_fa("")}
+    word = lambda g: max((k for k, n in names.items() if g.startswith(n)), key=lambda k: len(names[k]), default=None)
+    res = []
+    for e in CTRL["events"][-100:]:
+        m = re.match(r"(.+?) → (.+?)(?: · |$)", str(e.get("text")))
+        res.append({"t": rp_time(e.get("t")), "tunnels": [tun.get(i.lower()) for i in str(e.get("id")).split(",") if i],
+                    **({"from": word(m[1]), "to": word(m[2])} if m else {"kind": "watcher error" if str(e.get("text")).startswith("watcher error") else "other"})})
+    return res
+
+
+def rp_log():
+    """The last day of the journal as numbers: who reported what kind of error, how often, last when."""
+    out = subprocess.run(["journalctl", "--since", "-24h", "--no-pager", "-o", "short-unix", *(x for u in HEALTH_UNITS[:2] for x in ("-u", u))],
+                         capture_output=True, text=True, errors="replace", timeout=20).stdout
+    err = lambda w: isinstance(getattr(builtins, w or "", None), type) or w in ("HTTPError", "URLError", "SSLError", "OperationalError")
+    res = {}
+    for t, text in re.findall(r"^(\d+)\.\d+ \S+ \S+: (.*)$", out, re.M):
+        m = re.match(r"(?:\S+ \S+ )?\[(Warning|Error)\]|(Started|Stopped|Failed) |(\w+): (?:(\w+): )?", text, re.A)
+        if not m:
+            continue
+        who, what = m[3], m[4]
+        code = "xray " + m[1] if m[1] else m[2] or (who if err(who) else who + (" " + what if err(what) else "") if who in RP_LOG or callable(globals().get(who)) else None)
+        if code:
+            x = res.setdefault(code, {"n": 0})
+            x.update(n=x["n"] + 1, last=rp_time(int(t)))
+    return res
+
+
+def report():
+    line = {l["id"]: "modem%d" % (i + 1) for i, l in enumerate(NET["lines"])}
+    ports = sorted(load(E + "/ports.json", {}))
+    tun = {t.lower(): t if re.fullmatch("[A-Z]{2}", t) else "tunnel%d" % (i + 1) for i, t in enumerate(ports)}
+    size = dict(total=int, avail=int, used=int)
+    machine = lambda d: {**rp(d, load=r"\d+\.\d+( \d+\.\d+){2}", uptime=int), **{k: rp(d.get(k), **size) for k in ("mem", "disk", "tmp") if d.get(k)}}
+    ask = lambda a: router_call(a, timeout=15, post=False, base=RPANEL_URL)
+
+    def part(f):   # one part that fails leaves the others
+        try:
+            return f()
+        except Exception as e:
+            return {"error": type(e).__name__}
+
+    def server(ct):
+        return {**machine(ct), "xray": rp(ct, xray=RP_VER)["xray"], "https_only": os.path.exists(HTTPS_ONLY),
+                "services": rp(ct["services"], **dict.fromkeys(HEALTH_UNITS, "active|inactive|failed|activating|deactivating|reloading")),
+                "geo": {f: rp_time(ct["geo"].get(f)) for f in ("geoip", "geosite")}, "subs": {"sub%d" % (i + 1): rp_time(t) for i, t in enumerate(ct["subs"].values())},
+                "update": {**rp(ct["update"], result="success|exit-code|timeout|signal|core-dump|watchdog|oom-kill|resources|start-limit-hit"), "end": rp_time(ct["update"].get("end"))}}
+
+    def router(h):
+        r, n, st = h["router"], h["nuctun"], answers["status"]
+        files = (h["rgeo"].get("files") or {})
+        return {"answers": {"health": "error" not in r, "nuctun": "error" not in n, **{a: code for a, (code, _) in raw.items()}},
+                **machine(r), **rp(r, version=RP_VER, openwrt=RP_VER + r"(-rc\d+)?|SNAPSHOT"), "agent": rp_time(r.get("agent_t")),
+                "services": rp(r.get("services"), nuctun=bool, wanfailover=bool, nucpanel=bool), "killswitch": rp(r.get("killswitch"), installed=bool, enabled=int, active=int),
+                "nuctun": rp(n, running=bool), "default_tunnel": tun.get(str(n.get("tunnel")).lower()), "redirect": bool(n.get("redirect")),
+                "redirect_guard": bool((n.get("redirect") or {}).get("guard")), "geo": {f: rp_time((files.get(f) or {}).get("mtime")) for f in ("geoip", "geosite")},
+                **rp(st, internet=bool, tunnel_ok=bool, tunnel_ms=int)}
+
+    def modems():
+        own, fo = modems_state()["lines"], answers["failover"]
+        rows = {l.get("id"): l for l in fo.get("lines") or []}
+        look = {m.get("line"): m for m in answers["status"].get("modems") or []}
+        return {"follow": prefer_raw() == "router", "now": line.get(prefer_get()), "running": rp(fo, running=bool)["running"],
+                "active": line.get(fo.get("active")), "primary": line.get(fo.get("primary")),
+                "times": {k: rp(v, v=int)["v"] for k, v in (fo.get("cfg") or {}).items() if k in ("check", "web", "stable", "stable_max", "loss")},
+                "modems": {line[l["id"]]: {**rp(l, enabled=bool, modem="|".join(netcfg.MODEMS)), "router_interface": bool(l.get("iface")),
+                                           "here": rp(own.get(l["id"]), state=RP_STATE, wait=int, use=bool), "router": rp(rows.get(l["id"]), state=RP_STATE, wait=int, hold=int),
+                                           **rp(look.get(l["id"]), ping=int),
+                                           "signal": rp((look.get(l["id"]) or {}).get("signal"), type=r"[2-5]G\+?|LTE\+?|NR", bars=int, rsrp=int, rsrq=int, rssi=int, sinr=int)}
+                           for l in NET["lines"]}}
+
+    def history(days):
+        return {"tunnel" if k == "tun" else line.get(k): {**rp(x, known=int, up=int, n=int, longest=int),
+                                                          "last": [[rp_time(t), e - t, *rp({"s": s}, s=RP_STATE).values(), going] for t, e, s, going in x["last"]]}
+                for k, x in lh_get("days=%d" % days)["lines"].items()}
+
+    def tunnel_rows():
+        return {tun[t["id"].lower()]: {"line": line.get(t["line"]) or rp(t, line="auto|both")["line"], "off": t["off"], "nodes": len(t["own"]), "conns": t["conns"],
+                                       "alive": {line[l]: n for l, n in t["alive"].items()}, "group": (g := str(t["group"] or "none").split(":")[0].split("_other")[0]) in (*GROUP_NAMES, "backup", "none") and g,
+                                       "active_line": line.get((t["active"] or {}).get("line")) or rp(t["active"], line="both|chain")["line"], **rp(t["active"], delay_ms=int),
+                                       "manual": bool(t["manual"]), "manual_dead": bool(t["manual_dead"]), "backups": len(t["backup"] or []), "chain": bool(t["chain"])}
+                for t in tunnels()["tunnels"]}
+
+    raw = {}
+    if NET.get("router"):
+        with ThreadPoolExecutor(3) as ex:
+            raw = dict(zip(("status", "failover", "events"), ex.map(ask, ("status", "failover", "events"))))
+    answers = {a: raw[a][1] if a in raw and raw[a][0] == 200 else {} for a in ("status", "failover", "events")}
+    h = part(health)
+    return {"report": 1, "t": rp_time(time.time()), "version": VERSION, "server": part(lambda: server(h["ct"])),
+            "router": part(lambda: router(h)) if NET.get("router") else None, "modems": part(modems), "tunnels": part(tunnel_rows),
+            "history": {"%d days" % d: part(lambda: history(d)) for d in (1, 7, 30)},
+            "router_events": part(lambda: rp_events(answers["events"].get("events") or [], line)), "tunnel_events": part(lambda: rp_own_events(tun)), "log": part(rp_log)}
+
+
 def check_pass(pw):
     try:
         kind, salt, h = open(E + "/panel.pass").read().strip().split("$")
@@ -2406,11 +3589,7 @@ def check_pass(pw):
 def write_pass(pw):
     salt = os.urandom(16)
     h = hashlib.scrypt(pw.encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32).hex()
-    tmp = E + "/panel.pass.new"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write("scrypt$%s$%s\n" % (salt.hex(), h))
-    os.replace(tmp, E + "/panel.pass")
+    save_private(E + "/panel.pass", "scrypt$%s$%s" % (salt.hex(), h))
 
 
 def set_pass(pw=None):
@@ -2420,15 +3599,231 @@ def set_pass(pw=None):
         pw = secrets.token_urlsafe(9)
     write_pass(pw)
     if gen:
-        fd = os.open("/root/v2ray-panel-login.txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write("user: admin\npassword: %s\nhttp://%s:%d/app/\n" % (pw, *BIND))
+        save_private("/root/v2ray-panel-login.txt", "user: admin\npassword: %s\nhttps://%s:%d/app/" % (pw, *BIND))
         print("password written to /root/v2ray-panel-login.txt (read it, then delete the file)")
     else:
         print("password changed")
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Certificates and tokens. /etc/mihomo/tls: a private CA of this server (ca.crt, the only thing a browser or the router
+# installs) and the certificate of the panel's address (panel.pem). The CA is limited to home addresses, so a stolen key is
+# no use for web sites. Certificates start 30 days in the past: a device whose clock is a little behind still accepts them
+# (OpenWrt starts with the time of the newest file in /etc). The panel's own one is renewed here, two months early.
+# The router's API has a certificate that it signed itself: router.crt here, and its sha256 in the router's TOKEN.
+# Both on one port: a first byte 0x16 is TLS. While https_only does not exist plain HTTP works as before; with it, plain
+# HTTP gives only what is public (router.tgz) and sends browsers to HTTPS.
+# Tokens: router.token (this server -> router) and panel.token (router -> this server). A change (POST /token) keeps the old
+# ones good on both sides until "done", so a failure at any point leaves everybody connected.
+# ---------------------------------------------------------------------------------------------------------------
+TLS_DIR = E + "/tls"
+HTTPS_ONLY = E + "/https_only"
+ROUTER_TOKEN, PANEL_TOKEN, ROUTER_CRT = E + "/router.token", E + "/panel.token", E + "/router.crt"
+TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+TOKENS = []          # panel.token, then the old one while a change is not finished
+TOKEN_LOCK = threading.Lock()
+SSL_CNF = """[ca]
+default_ca=d
+[d]
+database=index
+new_certs_dir=.
+rand_serial=yes
+default_md=sha256
+policy=p
+[p]
+commonName=supplied
+[root]
+basicConstraints=critical,CA:TRUE,pathlen:0
+keyUsage=critical,keyCertSign
+subjectKeyIdentifier=hash
+nameConstraints=permitted;IP:10.0.0.0/255.0.0.0,permitted;IP:172.16.0.0/255.240.0.0,permitted;IP:192.168.0.0/255.255.0.0,permitted;IP:100.64.0.0/255.192.0.0,permitted;IP:%(ip)s/255.255.255.255,permitted;DNS:home.arpa
+[leaf]
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid:always
+subjectAltName=IP:%(ip)s
+"""
+
+
+def openssl(*a, cwd=None):
+    p = subprocess.run(["openssl", *a], cwd=cwd, capture_output=True, text=True, timeout=60)
+    if p.returncode:
+        raise RuntimeError("openssl %s: %s" % (a[0], p.stderr.strip()[-300:]))
+    return p.stdout
+
+
+def new_cert(kind, cn, days):
+    """Key and certificate as PEM text; kind root signs itself, leaf is signed by the CA."""
+    day = lambda n: time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + n * 86400))
+    with tempfile.TemporaryDirectory() as t:
+        for name, text in (("cnf", SSL_CNF % {"ip": BIND[0]}), ("index", "")):
+            with open(t + "/" + name, "w") as f:
+                f.write(text)
+        openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", "key", cwd=t)
+        openssl("req", "-new", "-key", "key", "-subj", "/CN=" + cn, "-out", "csr", cwd=t)
+        by = ("-selfsign", "-keyfile", "key") if kind == "root" else ("-cert", TLS_DIR + "/ca.crt", "-keyfile", TLS_DIR + "/ca.key")
+        openssl("ca", "-batch", "-notext", "-config", "cnf", *by, "-extensions", kind, "-startdate", day(-30), "-enddate", day(days), "-in", "csr", "-out", "crt", cwd=t)
+        return open(t + "/key").read(), open(t + "/crt").read()
+
+
+def tls_load(start=False):
+    """Make what is missing or soon out of date, and use it. Connections that are open keep the old certificate."""
+    os.makedirs(TLS_DIR, 0o700, exist_ok=True)
+    ca, pem = TLS_DIR + "/ca.crt", TLS_DIR + "/panel.pem"
+    if not os.path.exists(ca):   # never made again while it exists: every browser and the router would have to install the new one
+        key, crt = new_cert("root", "PolRah " + BIND[0], 7300)
+        save_private(TLS_DIR + "/ca.key", key)
+        save_private(ca, crt)
+    good = False
+    if os.path.exists(pem):
+        with contextlib.suppress(RuntimeError, KeyError, ValueError):
+            out = openssl("x509", "-in", pem, "-noout", "-dates", "-checkip", BIND[0])
+            t = {k: ssl.cert_time_to_seconds(v) for k, v in re.findall(r"not(Before|After)=(.+)", out)}
+            good = t["Before"] <= time.time() < t["After"] - 60 * 86400 and "does match" in out
+    if not good:   # 760 days in all: Apple refuses more than 825
+        save_private(pem, "".join(new_cert("leaf", "PolRah panel", 730)))
+    if start or not good:
+        TLS.load_cert_chain(pem)
+
+
+def tls_loop():
+    start = True   # until it worked once
+    while True:
+        try:
+            tls_load(start)
+            start = False
+        except Exception as e:
+            print("tls: %s" % e, file=sys.stderr)
+        time.sleep(3600)
+
+
+def ca_print():
+    """SHA-256 of the CA, as browsers and phones show it."""
+    try:
+        h = hashlib.sha256(ssl.PEM_cert_to_DER_cert(open(TLS_DIR + "/ca.crt").read())).hexdigest().upper()
+    except (OSError, ValueError):
+        return ""
+    return ":".join(h[i:i + 2] for i in range(0, 64, 2))
+
+
+def router_crt():
+    try:
+        with open(ROUTER_CRT, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def pinned(crt):
+    """Trust this certificate only. Its name does not matter then: the address of the router may change."""
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    c.check_hostname = False
+    c.load_verify_locations(cadata=crt)
+    return c
+
+
+def secret(path):
+    try:
+        return open(path).read().strip()
+    except OSError:
+        return ""
+
+
+def token_change(b):
+    """POST /token {step}: new = both tokens change, the old ones stay good; it can be run again after a failure. done = the old ones and
+    plain HTTP end, here and on the router. undo = back to the old ones. The answer never holds a token."""
+    step, fail = b.get("step"), lambda code, what, r=None: (code, {"ok": False, "error": what + (": " + r.get("error", "") if r else "")})
+    if step not in ("new", "done", "undo"):
+        return fail(400, "step: new | done | undo")
+    with TOKEN_LOCK:
+        cur, nxt, old, pold = (secret(p) for p in (ROUTER_TOKEN, ROUTER_TOKEN + ".next", ROUTER_TOKEN + ".old", PANEL_TOKEN + ".old"))
+        crt, router = router_crt(), NET.get("router")
+        if router and not crt:
+            return fail(409, "the router is connected without HTTPS: connect it again with its TOKEN first")
+        if step == "new":
+            if pold and pold != TOKENS[0] and not nxt:
+                return fail(409, "the last change is not finished: done or undo first")
+            if router and not nxt:
+                nxt = secrets.token_hex(16)
+                save_private(ROUTER_TOKEN + ".next", nxt)
+            if not pold or pold == TOKENS[0]:
+                p = secrets.token_hex(24)
+                save_private(PANEL_TOKEN + ".old", TOKENS[0])
+                save_private(PANEL_TOKEN, p)
+                TOKENS[:] = [p, TOKENS[0]]
+            if router:
+                code, r = panel_link(TOKENS[0], newtoken=nxt)
+                if code == 200:   # with the new token; the router asks this server for it, with the new panel token
+                    code, r = router_call("v2ray", post=False, base=RPANEL_URL, to=(router, nxt, crt))
+                if code != 200:
+                    return fail(502, "not changed, the old tokens still work; run new again, or undo", r)
+                save_private(ROUTER_TOKEN + ".old", cur)
+                os.replace(ROUTER_TOKEN + ".next", ROUTER_TOKEN)
+            return 200, {"ok": True}
+        if not (pold or nxt) or step == "done" and nxt:
+            return fail(409, "the change is not complete: run new again, or undo" if nxt else "no change to finish")
+        if step == "done" and old and old == cur:
+            return fail(409, "an undo is not finished: run undo again")
+        if step == "done":
+            if router:
+                code, r = router_call("token_done", post=True, base=RPANEL_URL)
+                if code != 200:
+                    return fail(502, "the router did not drop the old token; run done again", r)
+            del TOKENS[1:]
+            if not os.path.exists(HTTPS_ONLY):   # cookies of the time before may have crossed the network in clear
+                save_private(HTTPS_ONLY, "")
+                SESSIONS.clear()
+                sessions_changed()
+        else:
+            pold, old = pold or TOKENS[0], old or cur
+            if router:
+                save_private(ROUTER_TOKEN, old)   # first: the router takes it before and after its own step back
+                code, r = panel_link(pold, newtoken=old)
+                if code != 200:
+                    return fail(502, "the router did not answer; the old tokens work, run undo again", r)
+            save_private(PANEL_TOKEN, pold)
+            TOKENS[:] = [pold]
+        for p in (ROUTER_TOKEN + ".next", ROUTER_TOKEN + ".old", PANEL_TOKEN + ".old"):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(p)
+        return 200, {"ok": True}
+
+
+def local_post(path, body):
+    """CLI: ask the running service, so its memory and the files stay one."""
+    c = ssl.create_default_context(cafile=TLS_DIR + "/ca.crt")
+    req = urllib.request.Request("https://%s:%d%s" % (*BIND, path), json.dumps(body).encode(), {"Authorization": "Bearer " + secret(PANEL_TOKEN)})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=c)).open(req, timeout=200):
+            print("ok")
+    except urllib.error.HTTPError as e:
+        sys.exit("ERROR: " + json.load(e).get("error", ""))
+    except OSError as e:
+        sys.exit("ERROR: the panel does not answer: %s" % e)
+
+
+class Server(ThreadingHTTPServer):
+    def server_bind(self):   # without the reverse lookup of our own address: with a dead modem it held up the start for seconds
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def finish_request(self, sock, addr):   # in the thread of this connection: a slow client holds up nobody else
+        sock.settimeout(H.timeout)
+        if sock.recv(1, socket.MSG_PEEK) != b"\x16":
+            return super().finish_request(sock, addr)
+        with TLS.wrap_socket(sock, server_side=True) as s:
+            super().finish_request(s, addr)
+
+    def handle_error(self, request, addr):   # a client that left, was too slow or does not trust the certificate is no news
+        if not isinstance(sys.exc_info()[1], (ssl.SSLError, ConnectionError, TimeoutError)):
+            super().handle_error(request, addr)
+
+
 class H(BaseHTTPRequestHandler):
+    timeout = 20         # seconds without a byte from or to the client
+
     def log_message(self, *a):
         pass
 
@@ -2445,6 +3840,10 @@ class H(BaseHTTPRequestHandler):
     def reply(self, code, obj, extra=()):
         self.send(code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8", extra)
 
+    def download(self, name, obj):
+        self.send(200, json.dumps(obj, ensure_ascii=False, indent=1).encode(), "application/json; charset=utf-8",
+                  [("Content-Disposition", 'attachment; filename="%s-%s.json"' % (name, time.strftime("%Y%m%d-%H%M")))])
+
     def session(self):
         m = re.search(r"(?:^|;\s*)np_sid=([A-Za-z0-9_-]{20,64})", self.headers.get("Cookie", ""))
         if m and SESSIONS.get(sid_key(m.group(1)), 0) > time.time():
@@ -2452,7 +3851,8 @@ class H(BaseHTTPRequestHandler):
         return None
 
     def authed(self, post=False):
-        if self.headers.get("Authorization", "") == "Bearer " + TOKEN:
+        auth = self.headers.get("Authorization", "").encode()
+        if any([hmac.compare_digest(auth, b"Bearer " + t.encode()) for t in TOKENS]):
             return True
         if self.session():
             # cookie sessions: a POST needs the custom header (a cross-site form cannot send it)
@@ -2460,6 +3860,22 @@ class H(BaseHTTPRequestHandler):
                 return True
         self.reply(401 if not post else 403, {"ok": False, "error": "login required"})
         return False
+
+    def cookie(self, sid, age):
+        return [("Set-Cookie", "np_sid=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Strict%s" % (sid, age, "; Secure" if self.tls() else ""))]
+
+    def tls(self):
+        return isinstance(self.connection, ssl.SSLSocket)
+
+    def refused(self):
+        """Plain HTTP after the change to HTTPS: a page goes to its https address, a login or a token is not even looked at."""
+        if self.tls() or not os.path.exists(HTTPS_ONLY):
+            return False
+        if self.command == "GET" and "Authorization" not in self.headers:
+            self.send(302, b"", "text/plain", [("Location", "https://%s:%d/%s" % (*BIND, self.path.lstrip("/")))])
+        else:
+            self.reply(403, {"ok": False, "error": "HTTPS only"})
+        return True
 
     def body(self, limit=65536):
         n = int(self.headers.get("Content-Length") or 0)
@@ -2476,6 +3892,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         path = u.path
+        if path != "/app/router.tgz" and self.refused():   # the router checks its sha256 (routerLinkCard)
+            return
         if path in ("/", "/app"):
             self.send(302, b"", "text/plain", [("Location", "/app/")])
             return
@@ -2487,7 +3905,7 @@ class H(BaseHTTPRequestHandler):
                 self.reply(404, {"ok": False, "error": "not found"})
                 return
             try:
-                with open(WEB + "/" + name, "rb") as f:
+                with open(TLS_DIR + "/ca.crt" if name == "ca.crt" else WEB + "/" + name, "rb") as f:
                     self.send(200, f.read(), MIME[name], [("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'")])
             except OSError:
                 self.reply(404, {"ok": False, "error": "not found"})
@@ -2498,7 +3916,8 @@ class H(BaseHTTPRequestHandler):
         if not self.authed():
             return
         routes = {"/status": status, "/tcping": tcping, "/subs": subs, "/subscriptions": subscriptions, "/nodes": nodes, "/job": job_status,
-                  "/tunnels": tunnels, "/core": core, "/health": health, "/lines": lines_get, "/devnames": devnames_get, "/update": update_get}
+                  "/tunnels": tunnels, "/core": core, "/health": health, "/lines": lines_get, "/devnames": devnames_get, "/update": update_get,
+                  "/notify": notify_get, "/quota": quota_get}
         if path.startswith("/router/") and path[8:] in ROUTER_GET:
             if not qs_ok(u.query):
                 return self.reply(400, {"ok": False, "error": "bad query"})
@@ -2513,6 +3932,8 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200, ipowner(u.query))
         if path in ("/stats", "/history"):
             return self.reply(200, (hist_stats if path == "/stats" else hist_one)(u.query))
+        if path == "/linehist":
+            return self.reply(200, lh_get(u.query))
         if path in routes:
             self.reply(200, routes[path]())
         elif path == "/node/link":
@@ -2522,9 +3943,9 @@ class H(BaseHTTPRequestHandler):
             code, r = backup()
             if code != 200:
                 return self.reply(code, r)
-            name = "nucpanel-v2ray-backup-%s.json" % time.strftime("%Y%m%d-%H%M", time.localtime(r["t"]))
-            self.send(200, json.dumps(r, ensure_ascii=False, indent=1).encode(), "application/json; charset=utf-8",
-                      [("Content-Disposition", 'attachment; filename="%s"' % name)])
+            self.download("nucpanel-v2ray-backup", r)
+        elif path == "/report":
+            self.download("polrah-report", report())
         elif path == "/srvtest":
             self.reply(200, srvtest_get())
         elif path == "/tcping/force":
@@ -2537,6 +3958,8 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         path = u.path
         try:
+            if self.refused():
+                return
             if path == "/login":
                 return self.login()
             if path == "/logout":
@@ -2544,11 +3967,13 @@ class H(BaseHTTPRequestHandler):
                 if sid:
                     SESSIONS.pop(sid_key(sid), None)
                     sessions_changed()
-                return self.reply(200, {"ok": True}, [("Set-Cookie", "np_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
+                return self.reply(200, {"ok": True}, self.cookie("", 0))
             if not self.authed(post=True):
                 return
             if path == "/passwd":
                 return self.passwd()
+            if path == "/failover":
+                return self.reply(*fo_told(u.query))
             if path == "/prefer":
                 return self.prefer(parse_qs(u.query).get("line", [""])[0])
             if path.startswith("/router/") and (path[8:] in ROUTER_POST or path[8:] == "v2_sync"):
@@ -2597,10 +4022,16 @@ class H(BaseHTTPRequestHandler):
                 code, r = devnames_save(b)
             elif path == "/hide":
                 code, r = hide_save(b)
+            elif path == "/notify":
+                code, r = notify_save(b)
+            elif path in ("/notify/test", "/notify/chats"):
+                code, r = notify_try(b, path == "/notify/chats")
             elif path == "/setup/done":
                 code, r = setup_done()
             elif path == "/routerlink":
                 code, r = router_link(b)
+            elif path == "/token":
+                code, r = token_change(b)
             elif path == "/lines/save":
                 code, r = lines_save(b)
             elif path == "/lines/confirm":
@@ -2658,31 +4089,22 @@ class H(BaseHTTPRequestHandler):
             sid = secrets.token_urlsafe(30)
             SESSIONS[sid_key(sid)] = now + SESSION_TTL
             sessions_changed()
-            return self.reply(200, {"ok": True}, [("Set-Cookie", "np_sid=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Strict" % (sid, SESSION_TTL))])
+            return self.reply(200, {"ok": True}, self.cookie(sid, SESSION_TTL))
         self.failed("نام کاربری یا رمز نادرست است")
 
     def prefer(self, line):
-        """Preferred modem without waiting: the watcher reads the line of every tunnel from groups.json (pri), so it
-        moves them at once; the xray config (leastLoad costs, the fallback without a pin) follows in the background,
-        applied live. The build reads the stored line, so a full update running now cannot undo this."""
-        pri = line_n(line)
-        if pri is None:
-            return self.reply(400, {"ok": False, "error": "POST /prefer?line=" + "|".join(LINES.values())})
+        """Preferred modem without waiting: the watcher moves every tunnel at once; the xray config (leastLoad costs, the choice without a
+        pin) follows in the background, applied live. The build reads the stored line, so a full update running now cannot undo this."""
+        if line_n(line) is None and not (line == "router" and NET.get("router")):
+            return self.reply(400, {"ok": False, "error": "POST /prefer?line=" + "|".join([*LINES.values(), "router"])})
         try:
-            with CTRL["lock"]:
-                with open(E + "/prefer", "w") as f:
-                    print(line, file=f)
-                cfg, groups = tunnels_cfg(), load(X + "/groups.json", {})
-                for tid, g in groups.items():
-                    if (cfg.get(tid) or {}).get("line", "auto") not in LINES.values():
-                        g["pri"] = pri
-                        g["lines"] = [pri] if g.get("strict") and not g.get("both") else [pri] + [int(n) for n in LINES if int(n) != pri]
-                save_json(X + "/groups.json", groups)
-        except Exception as e:
+            with open(E + "/prefer", "w") as f:
+                print(line, file=f)
+        except OSError as e:
             return self.reply(500, {"ok": False, "error": str(e)})
         CTRL["wake"].set()
         threading.Thread(target=run_build, daemon=True).start()
-        self.reply(200, {"ok": True, "prefer": line})
+        self.reply(200, {"ok": True, "prefer": prefer_get(), "follow": line == "router"})
 
 
 if __name__ == "__main__":
@@ -2693,15 +4115,27 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--setpass":
         set_pass(sys.argv[2] if len(sys.argv) > 2 else None)
         sys.exit(0)
-    TOKEN = open(E + "/panel.token").read().strip()
-    if len(TOKEN) < 20:
+    if len(sys.argv) > 1 and sys.argv[1] == "--token":   # new | done | undo: see token_change
+        sys.exit(local_post("/token", {"step": (sys.argv + [""])[2]}))
+    if len(sys.argv) > 1 and sys.argv[1] == "--link":    # connect the router again; its TOKEN comes on stdin
+        sys.exit(local_post("/routerlink", {"token": sys.stdin.readline().strip()}))
+    TOKENS[:] = [t for t in (secret(PANEL_TOKEN), secret(PANEL_TOKEN + ".old")) if t]
+    if not TOKENS or len(TOKENS[0]) < 20:
         sys.exit("panel.token missing or too short")
     migrate_subs()
     threading.Thread(target=lines_wait, daemon=True).start()   # a change that was not confirmed before a restart
     CTRL["events"] = (load(EVENTS_FILE, []) or [])[-200:]
     SESSIONS.update({k: v for k, v in (load(SESSIONS_FILE, {}) or {}).items() if isinstance(v, (int, float)) and v > time.time()})
+    NS.update(load(NSTATE, {}) or {})
+    with contextlib.suppress(OSError):
+        FO["active"] = open(FOLLOW).read().strip()
     threading.Thread(target=watcher, daemon=True).start()
+    threading.Thread(target=fo_loop, daemon=True).start()
+    threading.Thread(target=notify_loop, args=(notify_tick,), daemon=True).start()
+    for bot in BOTS:                            # one thread each: a slow bot server holds up nothing else
+        threading.Thread(target=notify_loop, args=(bot_step, bot), daemon=True).start()
     threading.Thread(target=devauto_loop, daemon=True).start()
     threading.Thread(target=ipasn_loop, daemon=True).start()
     threading.Thread(target=geo_loop, daemon=True).start()
-    ThreadingHTTPServer(BIND, H).serve_forever()
+    threading.Thread(target=tls_loop, daemon=True).start()
+    Server(BIND, H).serve_forever()

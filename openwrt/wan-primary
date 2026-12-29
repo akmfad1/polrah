@@ -11,4 +11,6 @@ case "$1" in *[!a-z0-9]*) p= ;; *) p=$(uci -q get "wanfailover.$1.iface") ;; esa
 [ -n "$p" ] || { echo "usage: wan-primary $(uci show wanfailover | sed -n 's/^wanfailover\.\([a-z0-9]*\)=line$/\1/p' | tr '\n' '|')status"; exit 1; }
 uci set wanfailover.main.primary="$p"
 uci commit wanfailover
-echo "primary set to $1 (applies within a few seconds)"
+touch /tmp/wanfailover.hand   # the daemon does not wait for calm this time, and wakes up now
+[ ! -p /tmp/wanfailover.wake ] || echo 1<> /tmp/wanfailover.wake
+echo "primary set to $1"

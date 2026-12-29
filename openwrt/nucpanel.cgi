@@ -5,6 +5,7 @@
 package.path = "/usr/lib/nucpanel/?.lua;" .. package.path
 local np = require "nucpanel"
 local jsonc = require "luci.jsonc"
+local ip = require "luci.ip"
 
 local function reply(code, tbl)
 	io.write("Status: " .. code .. "\r\n")
@@ -20,10 +21,9 @@ end
 local q = {}
 for k, v in (os.getenv("QUERY_STRING") or ""):gmatch("([^&=]+)=([^&]*)") do q[k] = urldecode(v) end
 
-local token = np.cfg("token")
-local auth = (os.getenv("HTTP_AUTHORIZATION") or ""):match("^Bearer%s+(%S+)$")
-if not token or auth ~= token then
-	reply("403 Forbidden", { ok = false, error = "bad token" })
+local token, why = np.auth()
+if not token then
+	reply("403 Forbidden", { ok = false, error = why })
 	return
 end
 
@@ -33,14 +33,7 @@ local function need_post()
 	if not post then reply("405 Method Not Allowed", { ok = false, error = "POST required" }) return false end
 	return true
 end
-local function bg(cmd) os.execute("( " .. cmd .. " ) >/dev/null 2>&1 </dev/null &") end
 local function safe_id(s) return s and s:match("^[%w_]+$") end
--- Passwall2 actions that would (re)start it: refused while nuctun serves the traffic (both would redirect it).
-local function pw_blocked()
-	if not np.nuctun_active() then return false end
-	reply("409 Conflict", { ok = false, error = "nuctun is active: Passwall2 is retired (rollback: sh /etc/nuctun/nuctun-cutover.sh rollback)" })
-	return true
-end
 
 if a == "status" then
 	local s = np.readfile(np.DIR .. "/status.json")
@@ -59,26 +52,13 @@ elseif a == "clear_events" then
 	if not np.clear_events() then reply("500 Internal Server Error", { ok = false, error = "could not clear event log" }) return end
 	reply("200 OK", { ok = true })
 
-elseif a == "nodes" then
-	local profile = np.active_profile()
-	reply("200 OK", { ok = true, profile = profile,
-		current = np.profile_destination(profile), auto = "blc_main",
-		nodes = np.nodes(false), profiles = np.nodes(true) })
-
 elseif a == "usage" then
-	local nl = jsonc.parse(np.exec("nlbw -c json -g ip,mac")) or {}
-	local base = np.readjson(np.ETC .. "/usage_base.json") or { hosts = {} }
-	local hosts = {}
-	-- columns: ip, mac, conns, rx_bytes, rx_pkts, tx_bytes, tx_pkts
-	local idx = {}
-	for i, c in ipairs(nl.columns or {}) do idx[c] = i end
-	for _, row in ipairs(nl.data or {}) do
-		local ip, mac = row[idx.ip or 1], row[idx.mac or 2]
-		local rx, tx = row[idx.rx_bytes] or 0, row[idx.tx_bytes] or 0
-		local b = (base.hosts or {})[ip] or { rx = 0, tx = 0 }
-		local trx, ttx = rx - (b.rx or 0), tx - (b.tx or 0)
-		if trx < 0 or ttx < 0 then trx, ttx = rx, tx end
-		hosts[#hosts + 1] = { ip = ip, mac = mac, rx = rx, tx = tx, today_rx = trx, today_tx = ttx }
+	local base = np.readjson(np.ETC .. "/usage_base.json") or {}
+	local hosts = np.usage()
+	for _, h in ipairs(hosts) do
+		local b = (base.hosts or {})[h.ip .. " " .. h.mac] or (base.hosts or {})[h.ip] or { rx = 0, tx = 0 }   -- IP alone: file of an older agent
+		h.today_rx, h.today_tx = h.rx - b.rx, h.tx - b.tx
+		if h.today_rx < 0 or h.today_tx < 0 then h.today_rx, h.today_tx = h.rx, h.tx end   -- nlbwmon started a new month
 	end
 	local names = {}
 	for _, m in ipairs(np.uci_list("nucpanel", "main", "host")) do
@@ -92,115 +72,6 @@ elseif a == "traffic" then   -- nuctun outbound volume per day (90 days) and per
 	local t = np.readjson(np.DIR .. "/traffic.json") or np.readjson(np.ETC .. "/traffic.json") or {}
 	reply("200 OK", { ok = true, t = t.t, today = os.date("!%Y-%m-%d", os.time() + 12600), days = t.days or {}, months = t.months or {} })
 
-elseif a == "commands" then
-	local cmds = {}
-	local out = np.exec("uci -q show luci | grep '=command$'")
-	local i = 0
-	for sec in out:gmatch("luci%.([@%w%[%]_]+)=command") do
-		cmds[#cmds + 1] = { id = i, name = np.uci_get("luci", sec, "name") or "", command = np.uci_get("luci", sec, "command") or "" }
-		i = i + 1
-	end
-	reply("200 OK", { ok = true, commands = cmds })
-
-elseif a == "run" then
-	if not need_post() then return end
-	local id = tonumber(q.id or "")
-	local cmd = id and np.uci_get("luci", "@command[" .. id .. "]", "command")
-	if not cmd then reply("404 Not Found", { ok = false, error = "no such command" }) return end
-	local out = np.exec("timeout 50 sh -c " .. string.format("%q", cmd) .. " 2>&1; echo \"[exit $?]\"")
-	np.event("command", np.uci_get("luci", "@command[" .. id .. "]", "name") or cmd)
-	reply("200 OK", { ok = true, output = out })
-
-elseif a == "setnode" then
-	if not need_post() then return end
-	if pw_blocked() then return end
-	local node = q.node == "auto" and "blc_main" or safe_id(q.node)
-	local profile = np.active_profile()
-	if np.uci_get("passwall2", profile, "protocol") ~= "_shunt" then
-		reply("409 Conflict", { ok = false, error = "active profile is not a shunt" }) return
-	end
-	if not node or not np.uci_get("passwall2", node, "protocol") or
-		np.uci_get("passwall2", node, "protocol") == "_shunt" then
-		reply("404 Not Found", { ok = false, error = "no such destination node" }) return
-	end
-	os.execute("uci set passwall2." .. profile .. ".default_node=" .. node .. " && uci commit passwall2")
-	np.mozilla_nonweb(profile, node)
-	np.event("node", "node set to " .. np.node_name(node))
-	bg("/etc/init.d/passwall2 restart; sleep 8; touch " .. np.DIR .. "/refresh_exit")
-	reply("200 OK", { ok = true, node = node })
-
-elseif a == "tunnel" then
-	-- everything the Tunnel tab shows: Passwall2 on/off, profile, default node,
-	-- shunt rules with their destination and the Claude kill switch
-	local pw, order = np.uci_show("passwall2")
-	local profile = np.active_profile()
-	local p = pw[profile] or {}
-	local default_node = p.protocol == "_shunt" and (p.default_node or "") or ""
-	local ks = np.killswitch()
-	local rules = np.shunt_rules(profile, pw, order)
-	-- where each guarded service goes: its own shunt rule, else the default node
-	for _, g in ipairs(ks.groups) do
-		g.rule_target, g.rule_target_name = "", ""
-		for _, r in ipairs(rules) do
-			if g.rule ~= "" and r.id == g.rule then g.rule_target, g.rule_target_name = r.target, r.target_name end
-		end
-	end
-	reply("200 OK", { ok = true,
-		pw_enabled = np.uci_get("passwall2", "@global[0]", "enabled") == "1",
-		pw_running = np.trim(np.exec("pgrep -f passwall2/bin/xray")) ~= "",
-		profile = profile, profile_name = (p.remarks or profile), shunt = (p.protocol == "_shunt"),
-		default_node = default_node, default_name = np.node_name(default_node),
-		rules = rules, killswitch = ks })
-
-elseif a == "passwall" then
-	if not need_post() then return end
-	if q.on ~= "0" and q.on ~= "1" then reply("400 Bad Request", { ok = false, error = "on=0|1" }) return end
-	if q.on == "1" and pw_blocked() then return end
-	os.execute("uci set passwall2.@global[0].enabled=" .. q.on .. " && uci commit passwall2")
-	if q.on == "1" then
-		np.event("passwall", "enable requested")
-		bg("/etc/init.d/passwall2 restart; sleep 8; touch " .. np.DIR .. "/refresh_exit")
-	else
-		np.event("passwall", "disable requested")
-		bg("/etc/init.d/passwall2 stop")
-	end
-	reply("200 OK", { ok = true })
-
-elseif a == "setrule" then
-	if not need_post() then return end
-	if pw_blocked() then return end
-	local profile = np.active_profile()
-	if np.uci_get("passwall2", profile, "protocol") ~= "_shunt" then
-		reply("409 Conflict", { ok = false, error = "active profile is not a shunt" }) return
-	end
-	local rule = safe_id(q.rule)
-	if not rule or np.trim(np.exec("uci -q get passwall2." .. rule)) ~= "shunt_rules" then
-		reply("404 Not Found", { ok = false, error = "no such shunt rule" }) return
-	end
-	local node = q.node or ""
-	if node ~= "" and not np.SPECIAL_TARGETS[node] then
-		local proto = safe_id(node) and np.uci_get("passwall2", node, "protocol")
-		if not proto or proto == "_shunt" then
-			reply("404 Not Found", { ok = false, error = "no such destination node" }) return
-		end
-	end
-	if node == "_direct" then
-		for _, g in ipairs(np.killswitch().groups) do
-			if g.enabled and g.rule == rule then
-				reply("409 Conflict", { ok = false, error = "kill switch " .. g.name .. " is on: its rule cannot go direct" }) return
-			end
-		end
-	end
-	if node == "" then
-		os.execute("uci -q delete passwall2." .. profile .. "." .. rule .. "; uci commit passwall2")
-	else
-		os.execute("uci set passwall2." .. profile .. "." .. rule .. "=" .. node .. " && uci commit passwall2")
-	end
-	np.event("rule", (np.uci_get("passwall2", rule, "remarks") or rule) .. " -> " ..
-		(node == "" and "off" or (np.SPECIAL_TARGETS[node] and node or np.node_name(node))))
-	bg("/etc/init.d/passwall2 restart; sleep 8; touch " .. np.DIR .. "/refresh_exit")
-	reply("200 OK", { ok = true, rule = rule, node = node })
-
 elseif a == "killswitch" and not post then
 	-- groups with their config (domains, ranges, timeout) for the web panel; the POST below switches one on/off
 	local ks = np.killswitch()
@@ -213,7 +84,8 @@ elseif a == "killswitch" and not post then
 
 elseif a == "killswitch_save" or a == "killswitch_delete" then
 	-- killswitch_save: POST JSON {id, name, domains[], cidr4[], cidr6[], timeout}; creates (off) or replaces a group,
-	-- then "killswitch apply" (firewall sets live, dnsmasq nftset lines, nuctun client dnsmasq respawns).
+	-- then "killswitch apply" (firewall sets live, dnsmasq nftset lines, nuctun client dnsmasq respawns), which commits the
+	-- uci changes, or undoes them when nft refuses the rules.
 	-- killswitch_delete?group=<id>
 	if not need_post() then return end
 	local function bad(msg) reply("400 Bad Request", { ok = false, error = msg }) end
@@ -238,7 +110,7 @@ elseif a == "killswitch_save" or a == "killswitch_delete" then
 			if b[k] ~= nil and type(b[k]) ~= "table" then bad(k .. ": array expected") return end
 			b[k] = b[k] or {}
 			for _, v in ipairs(b[k]) do
-				if type(v) ~= "string" or #v > 100 or not v:match(p) then bad(k .. ": bad entry " .. tostring(v):sub(1, 60)) return end
+				if type(v) ~= "string" or #v > 100 or not v:match(p) or (k ~= "domains" and not ip.new(v)) then bad(k .. ": bad entry " .. tostring(v):sub(1, 60)) return end
 			end
 			total = total + #b[k]
 		end
@@ -253,15 +125,16 @@ elseif a == "killswitch_save" or a == "killswitch_delete" then
 			c[#c + 1] = "uci -q delete killswitch." .. id .. "." .. opt .. "; true"
 			for _, v in ipairs(b[k]) do c[#c + 1] = "uci add_list killswitch." .. id .. "." .. opt .. "=" .. v end
 		end
-		os.execute(table.concat(c, " && ") .. " && uci commit killswitch")
+		os.execute(table.concat(c, " && "))
 	end
-	if a == "killswitch_delete" then os.execute("uci delete killswitch." .. id .. " && uci commit killswitch") end
+	if a == "killswitch_delete" then os.execute("uci delete killswitch." .. id) end
 	local out = np.exec("/usr/sbin/killswitch apply 2>&1; echo \"[exit $?]\"")
+	if not out:match("%[exit 0%]") then bad("refused, nothing changed: " .. np.trim(out):sub(1, 300)) return end
 	if a == "killswitch_delete" then   -- no rule uses its sets any more (apply rebuilt the chains); a firewall reload would keep them
 		for _, s in ipairs({ "d4", "d6", "s4", "s6" }) do os.execute("nft delete set inet fw4 ks_" .. id .. "_" .. s .. " 2>/dev/null") end
 	end
 	np.event("killswitch", "kill switch group " .. id .. (a == "killswitch_delete" and " deleted" or " saved"))
-	reply("200 OK", { ok = out:match("%[exit 0%]") ~= nil, output = out, group = id })
+	reply("200 OK", { ok = true, output = out, group = id })
 
 elseif a == "killswitch" then
 	if not need_post() then return end
@@ -273,25 +146,12 @@ elseif a == "killswitch" then
 	local g = np.ks_group(ks, safe_id(q.group) or "")
 	if not g then reply("404 Not Found", { ok = false, error = "no such kill switch group" }) return end
 	local out = np.exec("/usr/sbin/killswitch " .. (q.on == "1" and "on " or "off ") .. g.id .. " 2>&1; echo \"[exit $?]\"")
-	np.event("killswitch", "kill switch " .. g.name .. (q.on == "1" and " on" or " off"))
 	g = np.ks_group(np.killswitch(), g.id)
 	if not g or g.active ~= (q.on == "1") then
 		reply("500 Internal Server Error", { ok = false, error = np.trim(out) }) return
 	end
+	np.event("killswitch", "kill switch " .. g.name .. (q.on == "1" and " on" or " off"))
 	reply("200 OK", { ok = true, output = out, group = g })
-
-elseif a == "setprofile" then
-	if not need_post() then return end
-	if pw_blocked() then return end
-	local profile = safe_id(q.profile)
-	local protocol = profile and np.uci_get("passwall2", profile, "protocol")
-	if not profile or profile == "examplenode" or not protocol then
-		reply("404 Not Found", { ok = false, error = "no such profile" }) return
-	end
-	os.execute("uci set passwall2.@global[0].node=" .. profile .. " && uci commit passwall2")
-	np.event("profile", "profile set to " .. np.node_name(profile))
-	bg("/etc/init.d/passwall2 restart; sleep 8; touch " .. np.DIR .. "/refresh_exit")
-	reply("200 OK", { ok = true, profile = profile })
 
 elseif a == "modem" then
 	if not need_post() then return end
@@ -301,6 +161,23 @@ elseif a == "modem" then
 	local out = np.exec("/usr/sbin/wan-primary " .. line.id)
 	np.event("primary", "primary modem: " .. line.label)
 	reply("200 OK", { ok = true, output = out })
+
+elseif a == "failover" then   -- GET: state of the modems and the numbers of wanfailover; POST check=&stable=&stable_max=&loss=&web= sets some of them
+	if post then
+		local set = {}
+		for k, d in pairs(np.FAILOVER_NUM) do
+			local v = q[k] and tonumber(q[k])
+			if q[k] and not (v and v == math.floor(v) and v >= d[2] and v <= d[3]) then
+				reply("400 Bad Request", { ok = false, error = string.format("%s: %d to %d", k, d[2], d[3]) }) return
+			end
+			if v then set[#set + 1] = "set wanfailover.main." .. k .. "=" .. v end
+		end
+		if #set == 0 then reply("400 Bad Request", { ok = false, error = "nothing to set" }) return end
+		os.execute("uci -q batch <<E\n" .. table.concat(set, "\n") .. "\ncommit wanfailover\nE\n")
+	end
+	local s, cfg, num = np.failover(), np.failover_cfg(), {}
+	for k, d in pairs(np.FAILOVER_NUM) do num[k] = { v = cfg[k], def = d[1], min = d[2], max = d[3] } end
+	reply("200 OK", { ok = true, running = s ~= nil, active = s and s.active, primary = s and s.primary, lines = s and s.lines or {}, cfg = num })
 
 elseif a == "lines" then   -- the lines, every interface that can be one, and the cards without an interface
 	local ifaces, used = {}, { lo = true }
@@ -374,30 +251,11 @@ elseif a == "ipv6" then   -- GET: state; POST mode=off|router|lan: switch, then 
 	end
 	reply("200 OK", jsonc.parse(np.exec("/usr/sbin/ipv6-mode status")))
 
-elseif a == "restart_passwall" then
-	if not need_post() then return end
-	if pw_blocked() then return end
-	np.event("passwall", "restart requested")
-	bg("/etc/init.d/passwall2 restart; sleep 8; touch " .. np.DIR .. "/refresh_exit")
-	reply("200 OK", { ok = true })
-
-elseif a == "sub_update" then
-	if not need_post() then return end
-	if pw_blocked() then return end
-	np.event("subscription", "update requested")
-	bg("lua /usr/share/passwall2/subscribe.lua start all manual")
-	reply("200 OK", { ok = true })
-
-elseif a == "refresh_exit" then
-	if not need_post() then return end
-	os.execute("touch " .. np.DIR .. "/refresh_exit")
-	reply("200 OK", { ok = true })
-
 elseif a == "snapshot" then
 	if not need_post() then return end
 	local host = np.cfg("proxmox")
 	if not host then reply("409 Conflict", { ok = false, error = "no Proxmox host set (uci nucpanel.main.proxmox)" }) return end
-	local out = np.exec("dbclient -y -i " .. np.ETC .. "/id_proxmox root@" .. host .. " snapshot 2>&1")
+	local out = np.exec("dbclient -y -i " .. np.ETC .. "/id_proxmox " .. np.q1("root@" .. host) .. " snapshot 2>&1")
 	np.event("snapshot", np.trim(out):sub(1, 120))
 	reply("200 OK", { ok = true, output = out })
 
@@ -422,30 +280,33 @@ elseif a == "health" then   -- system health card of the web panel (phase 3): se
 		load = (np.readfile("/proc/loadavg") or ""):match("^(%S+ %S+ %S+)") or "",
 		uptime = tonumber((np.readfile("/proc/uptime") or ""):match("^(%d+)")) or 0 })
 
-elseif a == "v2ray_link" then   -- POST {address, port, token}: where the tunnel server is (sent by its panel, /routerlink)
+elseif a == "v2ray_link" then   -- POST {address, port, token, ca, newtoken?}: where the tunnel server is (sent by its panel: /routerlink, /token)
 	if not need_post() then return end
 	local b = jsonc.parse(io.read("*a") or "")
 	if type(b) ~= "table" or not tostring(b.address):match("^%d+%.%d+%.%d+%.%d+$") or not tostring(b.port):match("^%d+$")
-		or not tostring(b.token):match("^[%w_-]+$") then reply("400 Bad Request", { ok = false, error = "address, port and token" }) return end
-	for _, c in ipairs({ "set nucpanel.v2ray=v2ray", "set nucpanel.v2ray.address=" .. b.address, "set nucpanel.v2ray.port=" .. b.port,
-		"set nucpanel.v2ray.token=" .. b.token, "commit nucpanel" }) do os.execute("uci " .. c) end
+		or not tostring(b.token):match("^[%w_-]+$") or (b.newtoken and not tostring(b.newtoken):match("^[%w_-]+$"))
+		or (b.ca and not tostring(b.ca):match("^%-%-%-%-%-BEGIN CERTIFICATE%-%-%-%-%-[%w+/=%s]+%-%-%-%-%-END CERTIFICATE%-%-%-%-%-%s*$"))
+		then reply("400 Bad Request", { ok = false, error = "address, port and token" }) return end
+	local set = { "nucpanel.v2ray=v2ray", "nucpanel.v2ray.address=" .. b.address, "nucpanel.v2ray.port=" .. b.port, "nucpanel.v2ray.token=" .. b.token }
+	if b.newtoken then   -- our own token changes too; the one of this request stays good until token_done
+		set[#set + 1] = "nucpanel.main.token=" .. b.newtoken
+		set[#set + 1] = "nucpanel.main.token_old=" .. (b.newtoken ~= token and token or "")
+	end
+	if b.ca and not np.writefile(np.PANEL_CA, b.ca) or not np.uci_set(set) then
+		reply("500 Internal Server Error", { ok = false, error = "settings not saved (is the disk full?)" }) return
+	end
+	reply("200 OK", { ok = true })
+
+elseif a == "token_done" then   -- POST: every client has the new token and comes over HTTPS: the old token and plain HTTP end
+	if not need_post() then return end
+	if os.getenv("HTTPS") ~= "on" or token ~= np.cfg("token") then reply("409 Conflict", { ok = false, error = "only with the new token over HTTPS" }) return end
+	if not np.uci_set({ "nucpanel.main.token_old=", "nucpanel.main.https_only=1" }) then reply("500 Internal Server Error", { ok = false, error = "settings not saved" }) return end
 	reply("200 OK", { ok = true })
 
 elseif a == "v2ray" then
 	local code, d = np.v2ray_call("GET", "status", 12)
 	if code ~= 200 or type(d) ~= "table" then reply("502 Bad Gateway", { ok = false, error = "V2ray service: HTTP " .. code }) return end
 	reply("200 OK", d)
-
-elseif a == "v2ray_prefer" then
-	if not need_post() then return end
-	local line = q.line or ""
-	if not line:match("^[a-z][a-z0-9]*$") then reply("400 Bad Request", { ok = false, error = "line=<line id>" }) return end
-	local code, d = np.v2ray_call("POST", "prefer?line=" .. line, 100)
-	if code ~= 200 or type(d) ~= "table" or d.ok ~= true then
-		reply("502 Bad Gateway", { ok = false, error = (type(d) == "table" and d.error) or ("V2ray service: HTTP " .. code) }) return
-	end
-	np.event("v2ray", "preferred line -> " .. line)
-	reply("200 OK", { ok = true, prefer = line })
 
 else
 	reply("400 Bad Request", { ok = false, error = "unknown action" })

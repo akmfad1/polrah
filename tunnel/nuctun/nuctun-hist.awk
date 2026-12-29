@@ -31,9 +31,9 @@ function parse(l,   n, a, i, e, k, v, ns, nd, np, nb) {
 	K = P "_" S "_" SP "_" DS "_" DP
 	return 1
 }
-# redirected TCP answers from router port 2101, tproxy UDP is not NATed (reply dst = device): through xray
+# redirected TCP answers from router port 2101 (2110-2199: devices with a rule of their own), tproxy UDP is not NATed (reply dst = device): through xray
 function exitof(   x) {
-	if (((R1 in IF) && (R1P == 2101 || R1P == 2107 || R1P == 2108)) || R2 == S) { x = XO[P " " S ":" SP]; return x == "" ? "xray" : x }
+	if (((R1 in IF) && R1P ~ /^21(0[178]|[1-9][0-9])$/) || R2 == S) { x = XO[P " " S ":" SP]; return x == "" ? "xray" : x }
 	return "b:" ((R2 in IF) ? ((IF[R2] in MOD) ? MOD[IF[R2]] : IF[R2]) : "?")
 }
 function emit(t, u, d,   s, h, ln) {
