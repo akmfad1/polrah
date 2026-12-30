@@ -137,7 +137,7 @@ write_dnsmasq() {
 		echo "log-queries"; echo "log-facility=$D/dns.log"   # IP -> name map for the API path view
 		echo "user=dnsmasq"; echo "group=dnsmasq"
 		ucode $FORCE dns
-		cat /var/etc/dnsmasq.conf.* 2>/dev/null | grep '^nftset='
+		cat /var/etc/dnsmasq.conf.* 2>/dev/null | grep '^nftset=' || :   # none without a kill switch domain: no failure
 	} > $D/dnsmasq.conf
 }
 # A device keeps an address it asked before the rule was made and does not ask again for a while: take the addresses the names of
