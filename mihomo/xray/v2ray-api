@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, urljoin
 
 # V2_* environment variables only for a side-by-side test copy (other dirs and ports); the service sets none
-VERSION = "1.3"   # of PolRah: raise it with every public release, /update/check looks for a higher one in the public repository
+VERSION = "1.4"   # of PolRah: raise it with every public release, /update/check looks for a higher one in the public repository
 E = os.environ.get("V2_ETC", "/etc/mihomo")
 X, S = E + "/xray", os.environ.get("V2_STATE", "/var/lib/mihomo")
 SHARE = os.environ.get("V2_SHARE", "/usr/share/nucpanel-v2ray")

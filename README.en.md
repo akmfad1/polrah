@@ -10,6 +10,16 @@ PolRah does not provide servers or subscriptions. You bring your own links. The 
 
 ![Dashboard with the network map](docs/dashboard.png)
 
+## What is new in 1.4
+- **The modem behind a node**: when a node is a proxy on another machine of your LAN, tell the nodes page which modem that machine uses.
+  Before, the map and the percentages showed the modem on the LAN card of the server, which could be wrong; now they say "LAN" until you
+  have told them. The way of the traffic does not change.
+- The uptime of a tunnel is shown only for modems on which it has nodes, no longer as 0% for the others.
+- A node added by hand is listed at once, also while another job is running; its check waits in line.
+- The router part now starts also when no domain is left in the kill switch. If you have a router, do the router step of the update too.
+
+How to update: [below](#update).
+
 ## What is new in 1.3
 **If you use version 1.2 or older with the router part, update as soon as you can.** Three security faults of the router part are fixed:
 
@@ -188,7 +198,7 @@ rm -rf /usr/share/nucpanel-v2ray /etc/mihomo /var/lib/mihomo
 ```
 
 ## Security
-- A new installation of 1.3 speaks only HTTPS, panel and router alike. Only the installer file of the router can be fetched over plain
+- A new installation (since 1.3) speaks only HTTPS, panel and router alike. Only the installer file of the router can be fetched over plain
   HTTP too; that is why the command of the panel checks its SHA-256.
 - Do not open port 8780 or the socks ports to the internet. From outside, use a VPN.
 - The backup file is not encrypted. It holds subscription addresses, node links and the logins of the tunnels.
@@ -204,9 +214,10 @@ update from 1.2 on Debian 13, both with an OpenWrt router and one modem, in Dock
 
 Not tested:
 
+- the update from 1.3 to 1.4 with the installer (the installer itself has not changed since 1.3)
 - a full virtual machine, an arm64 router, and more than two modems
 - a new router with two modems, and a modem on a network card without any system configuration
-- a restart of router and server after the update to 1.3, also with rules for devices
+- a restart of router and server after the update, also with rules for devices
 - alerts through a real bot of Bale or Telegram (only against a made-up server)
 - a package that is really used up (only simulated)
 - the certificate of the panel on phones
