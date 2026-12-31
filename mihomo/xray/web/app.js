@@ -3332,19 +3332,38 @@ function drawVer() {
   const b = $('#ver'); b.hidden = false; b.classList.toggle('new', v.newer);
   b.textContent = 'نسخه ' + v.version + (v.newer ? ' · نسخه ' + v.check.latest + ' آمده' : ''); b.title = 'بررسی نسخه تازه';
 }
+const VER_END = { ok: ['نصب شد', 'ok'], unchanged: ['نصب نشد؛ چیزی عوض نشد', 'bad'], back: ['سالم بالا نیامد؛ نسخه قبلی برگشت', 'bad'], broken: ['ناموفق؛ برگشت هم کامل نشد', 'bad'], '': ['نیمه‌کاره قطع شد', 'bad'] };
+let verT, verDraw = () => {};   // verDraw: redraws the open version dialog
+async function pollVer() {   // while a version is being installed; the panel itself restarts meanwhile, so no answer only means: ask again
+  clearTimeout(verT);
+  if (locked()) return;
+  await refreshVer(); verDraw();
+  if (S.ver.busy) verT = setTimeout(pollVer, 2000);
+  else if ((S.ver.last || {}).end === 'ok') location.reload();   // the page of the new version
+}
 function verDlg() {
   dialog('نسخه پُل‌راه', (f, close) => {
     const box = h('div', {});
     const draw = () => {
-      const v = S.ver || {}, c = v.check, cmd = 'curl -fsSL https://raw.githubusercontent.com/akmfad1/polrah/main/get.sh | bash';
+      const v = S.ver || {}, c = v.check, l = v.last, end = l && !v.busy && VER_END[l.end];
       box.replaceChildren(h('div', { class: 'kv' }, 'نسخه نصب‌شده', num(v.version || '—'), 'نسخه مخزن', c ? num(c.latest || 'بی شماره') : h('span', { class: 'mut' }, 'هنوز بررسی نشده'),
           ...(c ? ['آخرین بررسی', h('span', {}, fmtEvT(c.t))] : [])),
         h('p', { class: v.newer ? 'warn' : c ? 'ok' : 'mut' }, v.newer ? 'نسخه تازه‌ای آمده است.' : !c ? 'برای دیدن آخرین نسخه «بررسی کن» را بزنید.' : c.latest ? 'نسخه تازه‌تری در مخزن نیست.' : 'مخزن هنوز شماره نسخه ندارد؛ یعنی از نسخه نصب‌شده قدیمی‌تر است.'),
-        ...(v.newer ? [h('div', { class: 'mut' }, 'برای نصب، این دستور را روی سرور تونل با کاربر root اجرا کنید. تنظیم‌ها، تونل‌ها و رمز می‌مانند. به‌روزرسانی روتر در راهنمای مخزن است.'), h('pre', { class: 'ltr' }, cmd)] : []));
+        v.newer && v.own ? h('div', { class: 'mut' }, 'این نصب بخش‌های ویژه خودش را دارد و از مخزن عمومی به‌روز نمی‌شود.') : '',
+        v.newer && !v.own ? h('div', { class: 'mut' }, 'تنظیم‌ها، تونل‌ها و رمز می‌مانند. روتر جدا به‌روز می‌شود؛ روش آن در راهنمای مخزن است.') : '',
+        v.busy ? chip('در حال نصب نسخه ' + ((c || {}).latest || '') + '…', 'warn') : end ? h('div', { class: end[1] }, 'آخرین نصب، نسخه ' + l.to + ' (' + fmtT(l.t) + '): ' + end[0]) : '',
+        v.busy || (end && l.end !== 'ok') ? h('pre', { class: 'ltr' }, v.log || '…') : '');
+      check.disabled = !!v.busy; check.classList.toggle('pri', !v.newer || !!v.own);
+      inst.hidden = !v.newer || !!v.own; inst.disabled = !!v.busy; inst.textContent = 'نصب نسخه ' + ((c || {}).latest || '');
     };
-    draw();
-    f.append(box, h('div', { class: 'dlg-foot' }, btn('بررسی کن', async () => { const r = await act('/update/check', { via: coreVia }); if (r) { S.ver = r; drawVer(); draw(); } }, 'pri'),
-      viaSelect(), h('a', { class: 'btn', href: REPO, target: '_blank', rel: 'noopener' }, 'صفحه مخزن'), btn('بستن', close, 'ghost')));
+    const check = btn('بررسی کن', async () => { const r = await act('/update/check', { via: coreVia }); if (r) { S.ver = r; drawVer(); draw(); } });
+    const inst = btn('', async () => {
+      if (!await ask('نسخه ' + S.ver.check.latest + ' نصب شود؟\nپنل و شاید تونل‌ها چند ثانیه قطع می‌شوند. اگر نسخه تازه سالم بالا نیامد، نسخه و تنظیم‌های فعلی خودکار برمی‌گردند.', 'نصب کن')) return;
+      const r = await act('/update/install', { via: coreVia }); if (r) { S.ver = r; pollVer(); }
+    }, 'pri');
+    draw(); verDraw = draw;
+    if ((S.ver || {}).busy) pollVer();
+    f.append(box, h('div', { class: 'dlg-foot' }, inst, check, viaSelect(), h('a', { class: 'btn', href: REPO, target: '_blank', rel: 'noopener' }, 'صفحه مخزن'), btn('بستن', close, 'ghost')));
   });
 }
 const THEMES = { '': 'خودکار', light: 'روشن', dark: 'تیره' };

@@ -12,7 +12,7 @@ Web panel: GET /app/ (static, no login needed to load it), POST /login {user:"ad
 (/lines, /lines/save|confirm, /routerlink, /setup/done, /subscriptions, /sub/add|edit|delete|via, /nodes, /node/add|edit|rename|via|delete|test, /tunnel/kill, /job, /job/start, /tcping/force, /core, /core/check,
 /notify, /notify/test|chats, /quota: alerts on the phone and the forecast of the packages,
 /srvtest, /srvtest/save|delete: path of every modem to the servers of the user's list,
-/update, /update/check: a newer version in the public repository, /sitefind: domains a web site uses,
+/update, /update/check|install: a newer version in the public repository, /sitefind: domains a web site uses,
 /linehist?days=1|7|30: outages and ping of the modems and the default tunnel, /report: diagnostic report without secrets);
 see the section below.
 Password: POST /passwd {old,new} from a logged-in panel, or `v2ray-api --setpass [password]`. Logins of the listeners are never returned."""
@@ -1212,13 +1212,43 @@ def geo_loop():
 
 
 UPDATE_SRC = "https://raw.githubusercontent.com/akmfad1/polrah/main/mihomo/xray/v2ray-api"
+UPD, UPD_UNIT = S + "/panel-update", "nucpanel-panel-update"   # .json: result, .log: output of the last "v2ray-core panel"
+OWN_BUILD = False   # True: this installation has parts that the public repository lacks, an update from there would remove them
 ver_key = lambda v: [int(x) for x in v.split(".")] if v else []
 
 
 def update_get():
     """GET /update: the installed version and the last look at the public repository."""
     c = load(S + "/update.json", None)
-    return {"ok": True, "version": VERSION, "ca": ca_print(), "check": c, "newer": bool(c) and ver_key(c["latest"]) > ver_key(VERSION)}
+    try:
+        with open(UPD + ".log", encoding="utf-8", errors="replace") as f:
+            log = f.read()[-3000:]
+    except OSError:
+        log = ""
+    return {"ok": True, "version": VERSION, "ca": ca_print(), "check": c, "newer": bool(c) and ver_key(c["latest"]) > ver_key(VERSION),
+            "own": OWN_BUILD, "busy": upd_busy(), "last": load(UPD + ".json", None), "log": log}
+
+
+def upd_busy():
+    return os.path.exists("/run/systemd/transient/%s.service" % UPD_UNIT)
+
+
+def update_install(b):
+    """POST /update/install {via}: install the version that the last check found. In a unit of its own: install.sh restarts this service."""
+    u, via = update_get(), core_via(b)
+    if u["own"]:
+        return 409, {"ok": False, "error": "این نصب بخش‌های ویژه خودش را دارد و از مخزن عمومی به‌روز نمی‌شود"}
+    if not u["newer"]:
+        return 409, {"ok": False, "error": "نسخه تازه‌تری پیدا نشده است؛ اول «بررسی کن» را بزنید"}
+    if job_busy():
+        return 409, {"ok": False, "error": "یک به‌روزرسانی دیگر در جریان است؛ کمی بعد دوباره بزنید"}
+    open(UPD + ".log", "w").close()
+    out = "append:%s.log" % UPD
+    p = subprocess.run(["systemd-run", "-q", "--collect", "--unit", UPD_UNIT, "-p", "StandardOutput=" + out, "-p", "StandardError=" + out,
+                        CORE, "panel", u["check"]["latest"], via], capture_output=True, text=True, timeout=20)
+    if p.returncode:
+        return 500, {"ok": False, "error": "systemd-run: " + p.stderr.strip()[-300:]}
+    return 200, update_get()
 
 
 def update_check(b):
@@ -4061,6 +4091,9 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(200, {"ok": True}, self.cookie("", 0))
             if not self.authed(post=True):
                 return
+            if upd_busy() and self.session():   # going back would lose the change; the router (token) is still heard
+                self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 65536))   # closing with it unread loses the answer
+                return self.reply(409, {"ok": False, "error": "نسخه تازه در حال نصب است؛ پس از پایان آن دوباره بزنید"})
             if path == "/passwd":
                 return self.passwd()
             if path == "/failover":
@@ -4103,6 +4136,8 @@ class H(BaseHTTPRequestHandler):
                 code, r = core_check(b)
             elif path == "/update/check":
                 code, r = update_check(b)
+            elif path == "/update/install":
+                code, r = update_install(b)
             elif path == "/sitefind":
                 code, r = site_find(b)
             elif path == "/srvtest":

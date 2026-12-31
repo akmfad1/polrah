@@ -6,8 +6,11 @@
 #                                   not come back healthy the old binary is restored and xray restarted again
 #   v2ray-core rollback             swap xray and xray.prev (same test and health check)
 #   v2ray-core first <tag>          install.sh on a server without xray: same download and checksum, nothing to test or restart
+#   v2ray-core panel <version> [via]  install this version of PolRah from its public repository (install.sh) after keeping the
+#                                   program files and settings in $S/panel-prev.tgz; they are put back if the new version does not work
+#   v2ray-core panel-back           put them back by hand (also the settings, as they were before that update)
 # via: a tunnel id of ports.json (download through that tunnel's own socks port) or "direct" (default).
-# Run by v2ray-api (POST /core/check, job modes core_install / core_rollback); holds the v2ray-update lock while it
+# Run by v2ray-api (POST /core/check, job modes core_install / core_rollback, POST /update/install); holds the v2ray-update lock while it
 # changes the binary, so no update rebuilds or restarts xray at the same time.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -17,11 +20,16 @@ S=${V2_STATE:-/var/lib/mihomo}
 XRAY=${V2_XRAY:-/usr/local/bin/xray}
 SVC=nucpanel-v2ray.service
 REPO=https://github.com/XTLS/Xray-core
+POLRAH=https://codeload.github.com/akmfad1/polrah/tar.gz/refs/heads/main
+API=/usr/local/sbin/v2ray-api
+API_SVC=nucpanel-v2ray-api.service
 ASSET=Xray-linux-64.zip
 export XRAY_LOCATION_ASSET=/usr/local/share/xray
 log() { echo "$(date '+%F %T') $*"; }
 die() { log "ERROR: $*"; exit 1; }
 ver() { "$1" version 2>/dev/null | sed -n '1s/^Xray \([^ ]*\).*/\1/p'; }
+
+lan_ip() { python3 "${V2_SHARE:-/usr/share/nucpanel-v2ray}/netcfg.py" show | jq -r .lan.ip; }
 
 via() {   # proxy for curl through the environment (keeps the socks password off the command line)
 	local t=${1:-direct} p u w
@@ -31,7 +39,7 @@ via() {   # proxy for curl through the environment (keeps the socks password off
 	u=$(jq -r --arg t "$t" '.[$t].user // empty' $E/listeners.json)
 	w=$(jq -r --arg t "$t" '.[$t].pass // empty' $E/listeners.json)
 	[ -n "$p" ] && [ -n "$u" ] || die "unknown tunnel $t"
-	export ALL_PROXY="socks5h://$u:$w@$(python3 "${V2_SHARE:-/usr/share/nucpanel-v2ray}/netcfg.py" show | jq -r .lan.ip):$p"
+	export ALL_PROXY="socks5h://$u:$w@$(lan_ip):$p"
 }
 
 healthy() {   # the service stays up and its API answers
@@ -70,6 +78,42 @@ download() {   # $1 = tag, $2 = via, $3 = directory: xray of the release, its SH
 	unzip -q -o "$3/x.zip" xray -d "$3" || die "xray not found in the zip"
 	chmod 755 "$3/xray"
 	nv=$(ver "$3/xray"); [ "v$nv" = "$1" ] || die "the new binary says version '$nv', not $1"
+}
+
+panel_ver() { sed -n 's/^VERSION = "\([0-9.]*\)".*/\1/p' "$1"; }
+
+panel_up() {   # the panel service answers a request with its token and says version $1
+	local i
+	for i in {1..20}; do
+		sleep 1
+		curl -fs --noproxy '*' --cacert $E/tls/ca.crt -m 3 -H @<(echo "Authorization: Bearer $(cat $E/panel.token)") "https://$(lan_ip):8780/update" \
+			| jq -e --arg v "$1" '.version == $v' >/dev/null 2>&1 && return 0
+	done
+	log "the panel does not answer as version $1"
+	return 1
+}
+
+panel_new() {   # $1 = source folder, $2 = its version. A config that the new version cannot build counts as a failure too
+	NO_PROXY=$(lan_ip) timeout 1200 bash "$1/mihomo/xray/install.sh" </dev/null && panel_up "$2" || return 1
+	[ -s $X/config.json ] || return 0
+	V2_WAIT=300 v2ray-update --build && healthy
+}
+
+panel_back() {
+	local c; c=$(cat $X/config.json 2>/dev/null | sha256sum)
+	systemctl stop $API_SVC   # its last build must not write the new config again
+	exec 9> ${V2_LOCK:-/run/v2ray-update.lock}; flock -w 60 9 || true
+	tar -C / -xpzf $S/panel-prev.tgz || log "ERROR: not all files could be put back"
+	exec 9>&-
+	systemctl daemon-reload
+	[ ! -s $X/config.json ] || { [ "$c" = "$(sha256sum < $X/config.json)" ] && healthy; } || systemctl restart $SVC
+	systemctl start $API_SVC
+	panel_up "$(panel_ver $API)"
+}
+
+panel_result() {   # for GET /update. $1: "" running (or cut off), ok, unchanged, back = the old version is there again, broken
+	jq -n --arg from "$from" --arg to "$to" --arg end "$1" '{t: (now | floor), $from, $to, $end}' > $S/panel-update.json.new
+	mv -f $S/panel-update.json.new $S/panel-update.json
 }
 
 lock() { exec 9> ${V2_LOCK:-/run/v2ray-update.lock}; flock -w 150 9 || die "a v2ray update is still running"; }
@@ -113,6 +157,33 @@ rollback)
 	"$d/xray" run -test -c $X/config.json >"$d/test.log" 2>&1 || { sed 's/^/  /' "$d/test.log" | tail -5; die "xray $(ver "$d/xray") rejects the current config, nothing changed"; }
 	swap_in "$d/xray"
 	;;
+panel)
+	to=${2:-} from=$(panel_ver $API) end=unchanged
+	[[ $to =~ ^[0-9]+(\.[0-9]+)*$ ]] || die "bad version: $to"
+	panel_result ""
+	rm -rf $S/panel.??????   # left by an update that was cut off
+	d=$(mktemp -d $S/panel.XXXXXX); trap 'panel_result "$end"; rm -rf "$d"' EXIT
+	via "${3:-}"
+	log "downloading PolRah $to via ${3:-direct}"
+	curl -fsSL -m 300 --connect-timeout 15 "$POLRAH" | tar xz -C "$d" --strip-components=1 || die "download failed, nothing changed"
+	nv=$(panel_ver "$d/mihomo/xray/v2ray-api")
+	[ "$nv" = "$to" ] || die "the repository has version '$nv', not $to: check again; nothing changed"
+	lock
+	log "keeping version $from"
+	(umask 077; cd /; tar czf $S/panel-prev.tgz.new usr/local/sbin/v2ray-{api,update,core,check} usr/share/nucpanel-v2ray etc/systemd/system/nucpanel-* etc/mihomo) \
+		|| { rm -f $S/panel-prev.tgz.new; die "the backup failed, nothing changed"; }
+	mv -f $S/panel-prev.tgz.new $S/panel-prev.tgz
+	exec 9>&-   # install.sh builds the config and takes the lock itself
+	end=broken
+	if panel_new "$d" "$to"; then end=ok; log "version $to is running"; exit 0; fi
+	log "version $to does not work here: going back to $from"
+	if panel_back; then end=back; log "version $from is running again"; else log "version $from was put back but does not answer, see journalctl -u $API_SVC"; fi
+	exit 1
+	;;
+panel-back)
+	[ -s $S/panel-prev.tgz ] || die "no earlier version to go back to"
+	panel_back && log "version $(panel_ver $API) is running"
+	;;
 *)
-	sed -n '2,10p' "$0"; exit 2 ;;
+	sed -n '2,14p' "$0"; exit 2 ;;
 esac

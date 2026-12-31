@@ -1,3 +1,5 @@
+<img src="mihomo/xray/web/favicon.svg" width="96" alt="">
+
 # PolRah (پُل‌راه)
 
 [فارسی](README.md)
@@ -129,7 +131,10 @@ First the server, then the router. Settings, tunnels, ports and the password of 
 connections break off for a few seconds.
 
 1. Download a backup file from the settings page.
-2. Run the install command again on the server.
+2. In the panel, click the version number (bottom of the side bar; on a phone under «بیشتر»), then «بررسی کن» (check) and «نصب نسخه …»
+   (install). If GitHub is not reachable directly, choose a tunnel for the download there. If the new version does not come up healthy, the
+   earlier version and its settings come back by themselves.
+   If your panel does not have this button yet, run the install command again on the server this one time.
 3. If you have the router part, on the router (`SERVER` = address of your tunnel server):
 
 ```sh
@@ -166,6 +171,9 @@ If you had chosen a preferred modem for the tunnels in 1.2, it stays. To let the
 «همراه مودم فعال روتر» (with the active modem of the router) on the settings page.
 
 ## Go back to an older version
+If you installed the present version with the button of the panel, `v2ray-core panel-back` on the server brings back the one before it. The
+settings also go back to that time. For other versions:
+
 **Before you go back to 1.2, delete the rules that are limited to devices:** the old version applies them to all devices. The security
 faults of 1.2 come back too.
 
