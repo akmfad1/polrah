@@ -9,7 +9,7 @@ POST /failover?active=..  the router tells which modem it uses and how the other
 Every request needs "Authorization: Bearer <token in /etc/mihomo/panel.token>" (router CGI) or the cookie of a panel login.
 HTTPS and plain HTTP share the port: see "Certificates and tokens" below. `v2ray-api --token new|done|undo` changes the tokens.
 Web panel: GET /app/ (static, no login needed to load it), POST /login {user:"admin",pass} -> cookie, and the panel API
-(/lines, /lines/save|confirm, /routerlink, /setup/done, /subscriptions, /sub/add|edit|delete|via, /nodes, /node/add|edit|rename|delete|test, /tunnel/kill, /job, /job/start, /tcping/force, /core, /core/check,
+(/lines, /lines/save|confirm, /routerlink, /setup/done, /subscriptions, /sub/add|edit|delete|via, /nodes, /node/add|edit|rename|via|delete|test, /tunnel/kill, /job, /job/start, /tcping/force, /core, /core/check,
 /notify, /notify/test|chats, /quota: alerts on the phone and the forecast of the packages,
 /srvtest, /srvtest/save|delete: path of every modem to the servers of the user's list,
 /update, /update/check: a newer version in the public repository, /sitefind: domains a web site uses,
@@ -63,6 +63,22 @@ def line_name(n):
 def is_lan_ip(a):
     """LAN nodes (a socks proxy on another machine) are dialed over the LAN card on every line."""
     return bool(re.match(NET["lan"]["re"], str(a)))
+
+
+LAN = "@lan"   # in the place of a line id: a node of the LAN whose own way out is not known (no line id can look like this)
+
+
+def lan_line(node):
+    """Line a node of the LAN counts for. It is dialed over the LAN card, which says nothing about the modem its proxy leaves by:
+    only the user knows that ("via" in manual.json, set in the nodes page)."""
+    v = cached(E + "/manual.json", {}, lambda d: {"Manual|%s|" % m["name"]: m.get("via") for m in d}).get(node)
+    return v if v in LINES.values() else LAN
+
+
+def exit_line(tag):
+    """Line id to show and count for an outbound e<n>|<node>: the modem its traffic leaves by, or LAN."""
+    node = tag.split("|", 1)[1]
+    return lan_line(node) if node in xconf()["lan"] else LINES.get(tag[1], "")
 
 
 def load(path, default):
@@ -468,12 +484,19 @@ def manual_edit(action, b):
                     rename_refs(renamed, name)
             else:
                 lst.append({"id": "m%d" % (max([int(m["id"][1:]) for m in lst] + [0]) + 1), "link": link, "name": name})
+        elif action == "via":   # {id, line}: the modem a proxy of the LAN itself leaves by, "" = not known
+            cur = next((m for m in lst if m["id"] == b.get("id")), None)
+            if not cur or b.get("line") not in ("", *LINES.values()):
+                return 400, {"ok": False, "error": "id of a manual node and line: a line id or empty"}
+            cur["via"] = b["line"]
         elif action == "delete":
             n = len(lst)
             lst = [m for m in lst if m["id"] != b.get("id")]
             if len(lst) == n:
                 return 404, {"ok": False, "error": "unknown manual node"}
         save_json(E + "/manual.json", lst)
+    if action == "via":
+        hist_lan()
     return 200, {"ok": True, "note": "saved; press Fetch or Apply to use it"}
 
 
@@ -519,16 +542,22 @@ def nodes():
             sec = st.get("security", "none")
             host = s.get("address", "") if s.get("port") else (s.get("peers") or [{}])[0].get("endpoint", "")
             port = s.get("port", 0)
+        lan = not awg and is_lan_ip(host)
+        look = {l: obs.get("e%s|%s" % (i, tag), {}) for i, l in LINES.items()}
+        tcp = {l: t.get(l) for l in LINES.values()} if t else None
+        if lan:                               # one way over the LAN card, counted for the modem behind the node
+            look = {**dict.fromkeys(LINES.values(), {}), lan_line(tag): next(filter(None, look.values()), {})}
+            tcp = tcp and {lan_line(tag): next((v for v in tcp.values() if v is not None), None)}
         res.append({"tag": tag, "source": source, "name": name, "proto": proto,
-                    "net": net, "sec": sec, "only_line": LINES.get(str(awg.get("only_line"))) if awg else None,
+                    "net": net, "sec": sec, "only_line": LINES.get(str(awg.get("only_line"))) if awg else lan_line(tag) if lan else None, "lan": lan,
                     "host": host, "port": port,   # wireguard: peer endpoint
                     "country": known.get(tag, {}).get("loc", ""), "country_time": known.get(tag, {}).get("time", ""),
                     "alt": geo_other(known.get(tag, {}), geo),   # other countries by other services: unsure
                     "exit": exits.get(tag, {}), "applied": any("e%s|%s" % (i, tag) in outs for i in LINES),
                     # None: not watched on that modem (no outbound there, or the modem is set aside)
-                    "alive": {l: obs.get("e%s|%s" % (i, tag), {}).get("alive") for i, l in LINES.items()},
-                    "delay": {l: obs.get("e%s|%s" % (i, tag), {}).get("delay") for i, l in LINES.items()},
-                    "tcp": {l: t.get(l) for l in LINES.values()} if t else None,
+                    "alive": {l: o.get("alive") for l, o in look.items()},
+                    "delay": {l: o.get("delay") for l, o in look.items()},
+                    "tcp": tcp,
                     "manual": manual.get(name) if source == "Manual" else None})
     res.sort(key=lambda n: (n["country"] == "", n["country"], n["source"], n["name"]))
     return {"ok": True, "tcp_time": (_TC["data"] or {}).get("t"), "nodes": res}
@@ -537,7 +566,7 @@ def nodes():
 # ---------- test and stability history ----------
 # sample: hourly counts per key and line (n samples, up of them alive, ms = sum of the delays of the alive ones).
 # A node's key is its tag, line = a line id, sampled from the observatory; a tunnel's key is "t:<id>", line
-# <line id> = one of its own nodes was alive on that modem, line "" = the tunnel had a live node at all (any modem,
+# <line id> = one of its own nodes was alive on that modem (LAN: a node of the LAN, modem not known), line "" = the tunnel had a live node at all (any modem,
 # backups included). test: every manual test.
 HIST_DB = S + "/history.db"
 HIST_DAYS, SAMPLE_S = 30, 60
@@ -583,14 +612,19 @@ def hist_sample():
     rows = []
     groups = load(X + "/groups.json", {})
     on = [(tid, st) for tid, st in list(CTRL["state"].items()) if not st.get("off")]
-    for i, line in LINES.items():
-        mine = [(t[3:], o) for t, o in obs.items() if t.startswith("e%s|" % i)]
-        if any(o.get("alive") for _, o in mine):
-            rows += [(hour, k, line, 1, int(bool(o.get("alive"))), (o.get("delay") or 0) if o.get("alive") else 0) for k, o in mine]
+    by = {}
+    for t, o in obs.items():
+        if t[0] == "e":
+            by.setdefault(exit_line(t), {})[t[3:]] = o
+    live = any(o.get("alive") for o in obs.values())   # False right after a start: nothing has been asked yet
+    for line, mine in by.items():
+        if line == LAN and live or line and any(o.get("alive") for o in mine.values()):
+            rows += [(hour, k, line, 1, int(bool(o.get("alive"))), (o.get("delay") or 0) if o.get("alive") else 0) for k, o in mine.items()]
             for tid, _ in on:
                 g = groups.get(tid, {})
-                if g.get("own") and not g.get("chain"):   # a chain has no modem of its own
-                    ds = [o.get("delay") or 0 for o in (obs.get("e%s|%s" % (i, t), {}) for t in g["own"]) if o.get("alive")]
+                own = [mine[t] for t in g.get("own", []) if t in mine]
+                if own and not g.get("chain"):   # a chain has no modem of its own
+                    ds = [o.get("delay") or 0 for o in own if o.get("alive")]
                     rows.append((hour, "t:" + tid, line, 1, int(bool(ds)), min(ds, default=0)))
     for tid, st in on:
         g, delay = st.get("group"), obs.get(st.get("tag"), {}).get("delay") or 0
@@ -600,6 +634,26 @@ def hist_sample():
                        "n = n + excluded.n, up = up + excluded.up, ms = ms + excluded.ms", rows)
         db.execute("DELETE FROM sample WHERE h < ?", (hour - HIST_DAYS * 24,))
         db.execute("DELETE FROM test WHERE t < ?", (now - HIST_DAYS * 86400,))
+
+
+def hist_lan():
+    """Put the history of the LAN nodes under the line they count for now (lan_line): after the user has set it, and once for the
+    history from before there was that setting. The tunnels made of such nodes only are counted again from their nodes."""
+    lan, groups = {o["tag"] for o in all_nodes() if is_lan(o)}, load(X + "/groups.json", {})
+    with hist_db() as db:
+        moved = set()
+        for t in lan:
+            if db.execute("UPDATE OR REPLACE sample SET line = ? WHERE key = ? AND line != ?", (lan_line(t), t, lan_line(t))).rowcount:
+                moved.add(t)
+            db.execute("UPDATE test SET line = ? WHERE key = ? AND line != ?", (lan_line(t), t, lan_line(t)))
+            db.execute("DELETE FROM test WHERE key = ? AND rowid NOT IN (SELECT min(rowid) FROM test WHERE key = ? GROUP BY t)", (t, t))
+        for tid, g in groups.items():
+            own, k = g.get("own", []), "t:" + tid
+            if moved & set(own) and lan >= set(own):
+                db.execute("DELETE FROM sample WHERE key = ? AND line != ''", (k,))
+                # with max(up) the other columns come from that row
+                db.execute("INSERT INTO sample SELECT h, ?, line, n, max(up), ms FROM sample WHERE key IN (%s) AND h IN (SELECT h FROM sample "
+                           "WHERE key = ? AND line = '') GROUP BY h, line" % ",".join("?" * len(own)), (k, *own, k))
 
 
 def hist_stats(query):
@@ -729,7 +783,8 @@ def test_nodes(items, speed=False):
 
         inbounds, outbounds, rules, ports = [], [{"tag": "block", "protocol": "blackhole"}], [], {}
         for k, (key, ob) in enumerate(xray_items):
-            for i, line in ((int(n), l) for n, l in LINES.items()):
+            ways = [(int(n), l) for n, l in LINES.items()]
+            for i, line in [(ways[0][0], lan_line(key))] if is_lan(ob) else ways:   # a LAN node has one way
                 port = free_port()
                 ports[(key, line)] = port
                 o = json.loads(json.dumps(ob))
@@ -1397,7 +1452,8 @@ def switch_reason(obs, groups, old, new, pin, want):
     tags = tags_of[old] if down else tags_of.get(new, [])
     if not tags or not tags[0].startswith("e"):
         return "زنجیره دوباره جواب داد" if not down else "زنجیره جواب نمی‌دهد"
-    line = line_name(tags[0][1])
+    line = exit_line(tags[0])
+    line = "شبکه خانه" if line == LAN else line_name(line_n(line) if line else tags[0][1])
     if not down:
         return line + " دوباره جواب داد"
     subj = [k for k in obs if k.startswith("e%s|" % tags[0][1])]
@@ -2129,7 +2185,7 @@ def tunnels():
         tag = st.get("tag")
         active = None
         if tag:
-            line = "chain" if tag.startswith("c-") else "both" if st.get("group") == "both" else LINES.get(tag[1], "")
+            line = "chain" if tag.startswith("c-") else "both" if st.get("group") == "both" else exit_line(tag)
             base = tag.split("|", 1)[1]
             active = {"tag": base, "line": line, "delay_ms": obs.get(tag, {}).get("delay"),
                       "exit_ip": exits.get((base, int(tag[1])), "") if line != "chain" else "",
@@ -2137,8 +2193,9 @@ def tunnels():
         alive = dict.fromkeys(LINES.values(), 0)
         for t in g.get("own", []):
             for l in LINES:
-                if obs.get("e%s|%s" % (l, t), {}).get("alive"):
-                    alive[LINES[l]] += 1
+                ob = "e%s|%s" % (l, t)
+                if obs.get(ob, {}).get("alive"):
+                    alive[exit_line(ob)] = alive.get(exit_line(ob), 0) + 1
         res.append({"id": tid, "name": c.get("name") or "", "port": ports[tid], "country_tunnel": bool(re.match(r"^[A-Z]{2}$", tid)),
                     "members": c.get("members") or {"countries": [tid]}, "line": c.get("line", "auto"),
                     "strict_line": bool(c.get("strict_line")), "backup": c.get("backup", []), "chain": c.get("chain"),
@@ -3545,7 +3602,7 @@ def rp_log():
 
 
 def report():
-    line = {l["id"]: "modem%d" % (i + 1) for i, l in enumerate(NET["lines"])}
+    line = {l["id"]: "modem%d" % (i + 1) for i, l in enumerate(NET["lines"])} | {LAN: "lan"}
     ports = sorted(load(E + "/ports.json", {}))
     tun = {t.lower(): t if re.fullmatch("[A-Z]{2}", t) else "tunnel%d" % (i + 1) for i, t in enumerate(ports)}
     size = dict(total=int, avail=int, used=int)
@@ -4030,7 +4087,7 @@ class H(BaseHTTPRequestHandler):
             b = self.body()
             if path.startswith("/sub/") and path[5:] in ("add", "edit", "delete", "via"):
                 code, r = sub_edit(path[5:], b)
-            elif path.startswith("/node/") and path[6:] in ("add", "edit", "rename", "delete"):
+            elif path.startswith("/node/") and path[6:] in ("add", "edit", "rename", "via", "delete"):
                 code, r = manual_edit(path[6:], b)
             elif path == "/node/test":
                 code, r = node_test(b)
@@ -4163,6 +4220,10 @@ if __name__ == "__main__":
     NS.update(load(NSTATE, {}) or {})
     with contextlib.suppress(OSError):
         FO["active"] = open(FOLLOW).read().strip()
+    try:
+        hist_lan()
+    except Exception as e:
+        print("history: %s" % e, file=sys.stderr)
     threading.Thread(target=watcher, daemon=True).start()
     threading.Thread(target=fo_loop, daemon=True).start()
     threading.Thread(target=notify_loop, args=(notify_tick,), daemon=True).start()

@@ -32,6 +32,7 @@ How to update from 1.2 is described [below](#update-from-12).
 
 ## What it does
 - Subscriptions and single nodes: vless, vmess, trojan, shadowsocks, hysteria2, wireguard, AmneziaWG and socks5
+- For a proxy on another machine of your LAN, choose the modem behind it in the nodes page, so that the map and the percentages are right
 - One to four modems with priorities, automatic failover and separate traffic counts. A modem that answers ping but opens no page (a
   used-up package, for example) is left too (with the router)
 - Tunnels per country, named tunnels, chains of two nodes, backup tunnels

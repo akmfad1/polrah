@@ -25,7 +25,7 @@ const CN = { DE: 'آلمان', FI: 'فنلاند', TR: 'ترکیه', US: 'آمر
   JP: 'ژاپن', SG: 'سنگاپور', AT: 'اتریش', CH: 'سوئیس', PL: 'لهستان', RU: 'روسیه', IR: 'ایران', HK: 'هنگ‌کنگ', IN: 'هند', CZ: 'چک', LT: 'لیتوانی', MD: 'مولداوی' };
 const cn = (c) => c ? (CN[c.toUpperCase()] || c.toUpperCase()) : '—';
 // the lines (modems) come from /status and can change while the page is open: useLines fills these in place
-const LN = { chain: 'زنجیره', both: 'هر دو مودم', main: 'مودم اصلی', none: 'هیچ‌کدام' };   // names by line id
+const LN = { chain: 'زنجیره', both: 'هر دو مودم', main: 'مودم اصلی', none: 'هیچ‌کدام', '@lan': 'شبکه خانه' };   // names by line id
 const LINES = [];   // ids of the lines that are on, in the order of priority
 const IFL = {}, MN = {};   // router interface -> line id, name
 function useLines(st) {
@@ -35,6 +35,8 @@ function useLines(st) {
   LN.both = LINES.length > 2 ? 'همه مودم‌ها' : 'هر دو مودم';
   return JSON.stringify([LINES, LN, IFL]) !== old;
 }
+const LAN = '@lan';   // instead of a line id: a node of the LAN, the modem behind it is not known (v2ray-api lan_line)
+const linesOf = (o) => o && LAN in o ? [...LINES, LAN] : LINES;   // the lines a {line: value} of a node, tunnel or test speaks of
 const lineOpts = () => LINES.map((l) => [l, LN[l]]);
 const routerLines = () => lineOpts().filter(([l]) => Object.values(IFL).includes(l));   // the ones the router has an interface for
 const isLan = (ip) => !!(S.status && S.status.lan && new RegExp(S.status.lan.re).test(ip)) && ip !== S.status.router;
@@ -501,7 +503,7 @@ function netMap() {
     const x = a ? 'x:' + (a.country || '?') : 'x:down';
     const xn = node(x, 3, a ? cn(a.country) : 'قطع', a ? 'ok' : 'bad', [], a ? (a.exit_ip ? 'IP خروجی ' + lri(a.exit_ip) : '') : 'تونل بی گره زنده');
     xn.cc = a && a.country; if (!inactive) xn.act = true;
-    flows.push({ tags: [tg], path: ['t:' + t.id, ...(a ? [mN(modemOf(a.line))] : []), x], cls, dim: inactive });
+    flows.push({ tags: [tg], path: ['t:' + t.id, ...(a && a.line !== LAN ? [mN(modemOf(a.line))] : []), x], cls, dim: inactive });
   }
   // one exit for everything the router sends out without a tunnel, from its active modem: by IP in nftables (bypass,
   // direct4 = Iran and direct-list CIDRs, never reaches xray) plus by domain through xray's direct outbound
@@ -1124,7 +1126,7 @@ function tunnelCard(t) {
     open ? h('div', { class: 'kv more' },
       'مسیر', h('span', {}, a ? (LN[a.line] || a.line) + ' · ' + nodeSrc(a.tag) : '—'),
       'خروج', h('span', {}, a && a.country ? ccAll(a) + ' ' : '', a && a.exit_ip ? num(a.exit_ip, 'mut') : ''),
-      'گره زنده', h('span', {}, LINES.map((l) => [LN[l] + ' ', num(t.alive[l] || 0, t.alive[l] ? 'ok' : 'bad'), '   '])),
+      'گره زنده', h('span', {}, linesOf(t.alive).map((l) => [LN[l] + ' ', num(t.alive[l] || 0, t.alive[l] ? 'ok' : 'bad'), '   '])),
       'مودم', h('span', { class: 'mut' }, lineSetting(t)),
       'اتصال باز', h('span', { class: 'conns' }, num(t.conns || 0, t.conns ? '' : 'mut'),
         t.conns ? ibtn('stop', 'بستن همه اتصال‌های باز این تونل', () => killConns(t)) : null),
@@ -1181,7 +1183,7 @@ function pickNode(t) {
       list.replaceChildren(...(ns.length ? ns.map((n) => h('label', {},
         h('input', { type: 'radio', name: 'pk', checked: chosen === n.tag, onchange: () => { chosen = n.tag; } }),
         h('span', { class: 'cc' }, n.country || '?'), h('span', { class: 'nm' }, n.name), h('span', { class: 'mut' }, n.source),
-        LINES.map((l) => h('span', {}, LN[l] + ' ', aliveChip(n, l))),
+        linesOf(n.alive).map((l) => h('span', {}, LN[l] + ' ', aliveChip(n, l))),
         own.has(n.tag) ? null : chip('غیرعضو', 'warn'))) : [h('div', { class: 'empty' }, 'گره‌ای نیست')]));
     };
     draw();
@@ -1197,13 +1199,14 @@ function pickNode(t) {
 
 // ---------- stability history (v2ray-api /stats and /history) ----------
 const SDAYS = [[1, '۲۴ ساعت'], [7, '۷ روز'], [30, '۳۰ روز']];
-const anyDelay = (n) => LINES.map((l) => n.delay[l]).find((d) => d) || 1e6;
+const anyDelay = (n) => linesOf(n.delay).map((l) => n.delay[l]).find((d) => d) || 1e6;
 const upPct = (s) => s && s.n ? Math.floor(1000 * s.up / s.n) / 10 : null;
 const pctNum = (p) => p == null ? h('span', { class: 'mut' }, '—') : num(p + '%', p >= 99 ? 'ok' : p >= 90 ? 'warn' : 'bad');
 const statOf = (key, line) => S.stats && (S.stats.stats[key] || {})[line];
-function stabCell(key, title) {   // uptime of one node or tunnel in the chosen days; click: its history
+function stabCell(key, title) {   // uptime of one node or tunnel in the chosen days, on the modems it was watched on; click: its history
+  const st = S.stats && S.stats.stats[key], ls = linesOf(st).filter((l) => st && st[l]);
   return h('button', { type: 'button', class: 'btn sm ghost', title: 'تاریخچه پایداری (' + SDAYS.find((d) => d[0] === S.sdays)[1] + ')', onclick: () => histDialog(key, title) },
-    lineOpts().map(([l, t], i) => [i ? h('i', { class: 'sep' }, ' · ') : null, h('span', {}, h('span', { class: 'mut' }, t + ' '), pctNum(upPct(statOf(key, l))))]));
+    ls.length ? ls.map((l, i) => [i ? h('i', { class: 'sep' }, ' · ') : null, h('span', {}, h('span', { class: 'mut' }, LN[l] + ' '), pctNum(upPct(st[l])))]) : pctNum(null));
 }
 const HRANGES = [['24h', '۲۴ ساعت', 3600, 24], ['48h', '۴۸ ساعت', 3600, 48], ['7d', '۷ روز', 10800, 56], ['30d', '۳۰ روز', 86400, 30]];
 const niceY = (v) => { if (!(v > 0)) return 100; const e = Math.pow(10, Math.floor(Math.log10(v))), m = v / e; return ([1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find((x) => m <= x + 1e-9) || 10) * e; };
@@ -1342,7 +1345,7 @@ function buildHistChart(rows, range, line) {   // line: a row of the line histor
   return h('div', {}, wrap, hint, kpis);
 }
 function histDialog(key, title) {
-  const lines = key.startsWith('t:') ? [['', 'کل تونل (همه مودم‌ها و پشتیبان)'], ...lineOpts()] : lineOpts();
+  let lines = key.startsWith('t:') ? [['', 'کل تونل (همه مودم‌ها و پشتیبان)'], ...lineOpts()] : lineOpts();
   let rk = '48h', ln = lines[0][0], data = null;
   dialog('پایداری «' + title + '»', (f, close) => {
     const out = h('div', {}, h('div', { class: 'mut' }, 'در حال خواندن…'));
@@ -1352,7 +1355,7 @@ function histDialog(key, title) {
       const now = Date.now() / 1000, rows = data.hours.filter((r) => r.line === ln);
       const tests = data.tests.filter((r) => !ln || r.line === ln);
       const bar = h('div', { class: 'hc-bar' },
-        seg(lines.map(([v, t]) => [v, t]), ln, (v) => { ln = v; drawH(); }),
+        seg(lines, ln, (v) => { ln = v; drawH(); }),
         seg(HRANGES.map(([v, t]) => [v, t]), rk, (v) => { rk = v; drawH(); }));
       const sumRow = h('div', { class: 'row m0 mt2 small' }, h('span', { class: 'mut' }, 'آزمون دستی موفق:'), SDAYS.map(([d, name]) => {
         const part = tests.filter((r) => r.t > now - d * 86400), ok = part.filter((r) => r.ok).length;
@@ -1365,7 +1368,11 @@ function histDialog(key, title) {
           : h('div', { class: 'mut' }, 'آزمونی ثبت نشده')),
         h('div', { class: 'mut small mt2' }, 'پایداری از پایش زنده xray است (هر دقیقه یک نمونه، ۳۰ روز نگه‌داری). شکاف‌های بدون نمونه خالی نمایش داده می‌شوند و هیچ‌وقت صفر حساب نمی‌شوند.'));
     };
-    api('/history?key=' + encodeURIComponent(key)).then((j) => { data = j; drawH(); })
+    api('/history?key=' + encodeURIComponent(key)).then((j) => {
+      const has = (l) => j.hours.some((r) => r.line === l);
+      if (has(LAN)) lines = [...lines, [LAN, LN[LAN]]];
+      if (!has(ln)) ln = (lines.find(([l]) => has(l)) || lines[0])[0];   // a node of one modem opens with that modem
+      data = j; drawH(); })
       .catch((e) => out.replaceChildren(h('div', { class: 'bad' }, e.message)));
   }, 'wide-dlg');
 }
@@ -1386,7 +1393,7 @@ function cardTest(t) {   // one kv row of the card: the last stored test of the 
   if (!last) return null;
   const at = fmtEvT(Math.max(...Object.values(last).map((r) => r.t)));
   return ['آزمون', h('span', { title: 'زمان آزمون ' + at },   // the time shows on hover only
-    LINES.map((l, i) => [i ? ' · ' : '', h('span', { class: 'mut' }, LN[l] + ' '), last[l] ? resultShort(last[l]) : h('span', { class: 'mut' }, '—')]))];
+    linesOf(last).map((l, i) => [i ? ' · ' : '', h('span', { class: 'mut' }, LN[l] + ' '), last[l] ? resultShort(last[l]) : h('span', { class: 'mut' }, '—')]))];
 }
 
 // ---------- tests and links ----------
@@ -1595,9 +1602,9 @@ function renderTunnels(b) {
 // ---------- nodes page (like v2rayN's server list) ----------
 function nodeRows() {
   const f = S.flt, q = f.q.toLowerCase(), k = S.sort.k, d = S.sort.d;
-  const val = (n) => k === 'stab' ? 101 - Math.max(...LINES.map((l) => upPct(statOf(n.tag, l)) ?? -1)) : LINES.includes(k) ? (n.alive[k] ? n.delay[k] || 1e6 : 2e6) : (n.country || '~') + n.name;
+  const val = (n) => k === 'stab' ? 101 - Math.max(...linesOf(n.alive).map((l) => upPct(statOf(n.tag, l)) ?? -1)) : LINES.includes(k) ? (n.alive[k] ? n.delay[k] || 1e6 : 2e6) : (n.country || '~') + n.name;
   return (S.nodes ? S.nodes.nodes : []).filter((n) => (!f.cc || n.country === f.cc) && (!f.src || n.source === f.src)
-    && (!f.live || LINES.some((l) => n.alive[l])) && (!q || (n.name + ' ' + n.host + ' ' + n.proto).toLowerCase().includes(q)))
+    && (!f.live || linesOf(n.alive).some((l) => n.alive[l])) && (!q || (n.name + ' ' + n.host + ' ' + n.proto).toLowerCase().includes(q)))
     .sort((a, b) => { const x = val(a), y = val(b); return (x < y ? -1 : x > y ? 1 : 0) * d; });
 }
 function usedBy(tag) { return (S.tunnels || []).filter((t) => t.own.includes(tag)); }
@@ -1646,6 +1653,13 @@ function renderNodes(b) {
   fillSel('fsrc', [...new Set(all.map((n) => n.source))].sort(), S.flt.src, 'همه اشتراک‌ها');
   drawNodeTable();
 }
+function viaDlg(n) {   // a proxy on another machine of the LAN: only the user knows which modem that machine uses
+  dialog('مودم پشت «' + n.name + '»', (f, close) => f.append(
+    h('div', { class: 'mut' }, 'این گره یک پروکسی در شبکه خانه است و خودش به اینترنت وصل می‌شود. مودمی را که آن دستگاه از آن بیرون می‌رود انتخاب کنید تا نقشه و درصدها درست باشند. مسیر ترافیک عوض نمی‌شود.'),
+    seg([['', 'نامعلوم'], ...lineOpts()], n.only_line === LAN ? '' : n.only_line, async (line) => {
+      if (await act('/node/via', { id: n.manual, line }, 'ذخیره شد')) { close(); refreshNodes(); refreshStats(); refreshTunnels(); }
+    }), h('div', { class: 'dlg-foot' }, btn('بستن', close, 'ghost'))));
+}
 function drawNodeTable() {
   const t = $('#ntable'); if (!t) return;
   const rows = nodeRows();
@@ -1661,8 +1675,9 @@ function drawNodeTable() {
       (n.alt || []).length ? h('div', { class: 'tuns' }, h('span', { class: 'chip warn', title: 'Cloudflare: ' + cn(n.country) + '. ' + 'ip-api یا ip2location: ' + n.alt.map(cn).join('، ') + '. تونل کشوری اول گره‌های مطمئن را برمی‌دارد.' }, 'کشور نامطمئن: ' + ccAll(n))) : '',
       h('div', { class: 'mut small' }, n.source + ' · ' + n.proto + (n.net ? '/' + n.net : '') + (n.sec && n.sec !== 'none' ? '/' + n.sec : '')),
       n.manual && !n.country_time && !Object.keys(n.exit).length ? h('div', { class: 'tuns' }, chip('هنوز بررسی نشده', 'warn')) : '',
+      n.lan && n.manual ? h('div', { class: 'tuns' }, btn('مودم پشت گره: ' + (n.only_line === LAN ? 'نامعلوم' : LN[n.only_line]), () => viaDlg(n), 'sm ghost')) : '',
       usedBy(n.tag).length ? h('div', { class: 'tuns' }, usedBy(n.tag).map((x) => chip(tunName(x) + (x.manual === n.tag ? ' ★' : ''), x.active && x.active.tag === n.tag ? 'ok' : ''))) : '')),   // tunnels it is a member of (★ manual pick, green = in use now)
-    ...LINES.map((l) => h('td', {}, h('div', {}, h('div', {}, aliveChip(n, l)), testCell(n, l)))),   // live delay, then the last test
+    ...(n.only_line === LAN ? [LAN] : LINES).map((l) => h('td', l === LAN ? { colspan: LINES.length, 'data-label': LN[LAN] } : {}, h('div', {}, h('div', {}, aliveChip(n, l)), testCell(n, l)))),   // live delay, then the last test
     h('td', {}, stabCell(n.tag, n.name)),
     h('td', { class: 'acts' }, ibtn('test', 'آزمون اتصال', () => testTags([n.tag], 'conn'), '', { disabled: S.testing }),
       ibtn('speed', 'آزمون سرعت', () => testTags([n.tag], 'speed'), '', { disabled: S.testing }), ibtn('link', 'لینک و QR', () => showLink(n)),
@@ -1713,7 +1728,7 @@ async function testTags(tags, kind, tunnel) {   // kind conn: 6 nodes per reques
   } finally { S.testing = false; S.tprog = null; drawNodeTable(); }
   refreshNodes();   // a test also stores the exit country of the node
 }
-const testText = (j) => LINES.filter((l) => j.results.link[l]).map((l) => { const r = j.results.link[l]; return LN[l] + ': ' + (r.ok ? r.loc + ' ' + (r.ms || '?') + ' ms' : 'ناموفق'); }).join('   |   ');
+const testText = (j) => linesOf(j.results.link).filter((l) => j.results.link[l]).map((l) => { const r = j.results.link[l]; return LN[l] + ': ' + (r.ok ? r.loc + ' ' + (r.ms || '?') + ' ms' : 'ناموفق'); }).join('   |   ');
 const awgLineSel = (cur) => h('select', {}, h('option', { value: '' }, LN.both), lineOpts().map(([l, tx]) => h('option', { value: l, selected: cur === l }, 'فقط ' + tx)));
 function addNodeDlg() {
   dialog('افزودن گره', (f, close) => {
@@ -2459,7 +2474,7 @@ function rowModem(r) {
   if (r.out === 'bypass') return r.modem;
   if (r.out === 'direct' || r.out === 'xray') return act;
   if (/^line /.test(r.out)) return LM[r.out.slice(5)];
-  if (/^tunnel /.test(r.out)) { const t = tunById((R.v2 || {})[r.out.slice(7).toLowerCase()]), a = t && t.active; return a ? LM[a.line] || act : ''; }
+  if (/^tunnel /.test(r.out)) { const t = tunById((R.v2 || {})[r.out.slice(7).toLowerCase()]), a = t && t.active; return a && a.line !== LAN ? LM[a.line] || act : ''; }
   return '';
 }
 function connRows() {   // filtered rows, grouped per S.pf.g (conn | host | dev)
@@ -3102,7 +3117,7 @@ let corePre = false, coreVia = null, corePick = null;
 try { corePre = localStorage.getItem('v2p_core_pre') === '1'; } catch (e) {}
 function viaSelect(last) {   // download path of the tunnel server (GitHub, a web site): one choice for the whole panel
   const tuns = S.tunnels || [];
-  if (!coreVia) coreVia = last || ((tuns.find((t) => !t.off && LINES.some((l) => t.alive[l])) || {}).id) || 'direct';
+  if (!coreVia) coreVia = last || ((tuns.find((t) => !t.off && linesOf(t.alive).some((l) => t.alive[l])) || {}).id) || 'direct';
   return h('select', { 'aria-label': 'مسیر دریافت', onchange: (e) => { coreVia = e.target.value; } },
     h('option', { value: 'direct', selected: coreVia === 'direct' }, 'مستقیم (بی تونل)'),
     tuns.filter((t) => !t.off || t.id === coreVia).map((t) => h('option', { value: t.id, selected: coreVia === t.id }, 'از راه تونل ' + tunName(t))));
@@ -3451,7 +3466,7 @@ new MutationObserver(() => { if (labT) return; labT = requestAnimationFrame(() =
   for (const t of document.querySelectorAll('#app table.tbl')) {
     const head = t.querySelector('tr'); if (!head || !head.querySelector('th')) continue;
     const names = [...head.children].map((c) => c.querySelector('input') ? '' : c.textContent.replace(/[▴▾]/g, '').trim());
-    for (const r of t.querySelectorAll('tr')) if (r !== head) [...r.children].forEach((c, i) => { if (c.dataset.label === undefined) c.dataset.label = names[i] || ''; });
+    for (const r of t.querySelectorAll('tr')) if (r !== head) { let i = 0; for (const c of r.children) { if (c.dataset.label === undefined) c.dataset.label = names[i] || ''; i += c.colSpan; } }
   } }); }).observe($('#app'), { childList: true, subtree: true });
 try { const th = localStorage.getItem('v2p_theme'); if (th) document.documentElement.dataset.theme = th; } catch (e) {}
 try { localStorage.removeItem('v2p_tab'); } catch (e) {}   // the open tab used to be shared by every browser tab; it is in the address now
