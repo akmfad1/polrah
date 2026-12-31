@@ -460,7 +460,7 @@ def manual_edit(action, b):
             if any(m["name"] == name for m in lst if m is not cur):
                 return 400, {"ok": False, "error": "a manual node with this name exists"}
             renamed = cur and name != cur["name"] and cur["name"]
-            if renamed and (lock_held() or (JOB["p"] and JOB["p"].poll() is None)):   # v2ray-update writes countries/exits
+            if renamed and job_busy():   # v2ray-update writes countries/exits
                 return 409, {"ok": False, "error": "an update is running; rename the node when it has finished"}
             if cur:
                 cur["link"], cur["name"] = link, name
@@ -477,9 +477,18 @@ def manual_edit(action, b):
     return 200, {"ok": True, "note": "saved; press Fetch or Apply to use it"}
 
 
+def all_nodes():
+    """nodes.json with the hand-added nodes as they are stored now: a new one is there at once, before its job has run."""
+    lst, res = manual_list(), load(S + "/nodes.json", [])
+    names, have = {m["name"] for m in lst}, {o["tag"] for o in res}
+    res = [o for o in res if not o["tag"].startswith("Manual|") or o["tag"][7:-1] in names]
+    new = [link_outbound(m["link"], "Manual|") for m in lst if "Manual|%s|" % m["name"] not in have]
+    return res + [dict(o, tag=o["tag"] + "|") for o in new if o]
+
+
 def nodes():
     """Every node of the merged list with its country, live state, last TCP ping and exit IP per line."""
-    allnodes = load(S + "/nodes.json", [])
+    allnodes = all_nodes()
     known, geo = load(S + "/countries.json", {}), load(GEO, {})
     obs = observatory() or {}
     outs = xconf()["outs"]                    # only nodes of tunnels in service have outbounds
@@ -799,7 +808,7 @@ def node_test(b):
         tags = b.get("tags")
         if not isinstance(tags, list) or not 0 < len(tags) <= (1 if b.get("speed") else 12):
             return 400, {"ok": False, "error": "tags: 1 to 12 node tags (speed test: one)"}
-        by = {o["tag"]: o for o in load(S + "/nodes.json", [])}
+        by = {o["tag"]: o for o in all_nodes()}
         for t in tags:
             if t not in by:
                 return 404, {"ok": False, "error": "unknown node"}
@@ -832,7 +841,10 @@ def node_link(tag):
     src = base.split("|", 1)[0]
     if not NAME_RE.match(src):
         return 400, {"ok": False, "error": "bad tag"}
-    link = load(S + "/links.%s.json" % src, {}).get(base)
+    if src == "Manual":
+        link = next((m["link"] for m in manual_list() if "Manual|" + m["name"] == base), None)
+    else:
+        link = load(S + "/links.%s.json" % src, {}).get(base)
     if not link:
         return 404, {"ok": False, "error": "no link stored for this node (it comes with the next fetch)"}
     return 200, {"ok": True, "link": link}
@@ -1058,7 +1070,13 @@ def lock_held():
         return False
 
 
-JOB = {"p": None, "mode": "", "t": 0, "done": True}
+JOB = {"p": None, "mode": "", "t": 0, "done": True, "next": False}   # next: a manual job waits for the running one
+
+
+def job_busy():
+    return lock_held() or bool(JOB["p"] and JOB["p"].poll() is None)
+
+
 JOB_LOG = S + "/update.log"
 JOB_ARGS = {"fetch": ["--fetch"], "subs": ["--subs"], "quick": ["--quick"], "manual": ["--quick", "Manual"], "apply": []}   # manual: no subscription is fetched
 TAG_RE = re.compile(r"^v\d+(\.\d+){1,3}$")
@@ -1203,6 +1221,15 @@ def site_find(b):
     return 200, {"ok": True, "site": site, "scripts": len(js), "hosts": [{"host": x, "src": sorted(s)} for x, s in sorted(found.items())]}
 
 
+def manual_wait():
+    """Start the manual job that was asked for while another one ran."""
+    while job_busy():
+        time.sleep(1)
+    job_status()   # the end of the old job is handled before the new one takes its place
+    JOB["next"] = False   # before the start: a node added from now on asks again
+    job_start({"mode": "manual"})
+
+
 def job_start(b):
     mode = str(b.get("mode", ""))
     if mode in JOB_ARGS:
@@ -1222,10 +1249,16 @@ def job_start(b):
         cmd = [UPDATE, "--quick", name]
     else:
         return 400, {"ok": False, "error": "mode: fetch | subs | quick | manual | sub | apply | core_install | core_rollback"}
-    if lock_held() or (JOB["p"] and JOB["p"].poll() is None):
+    if job_busy():
+        if mode == "manual":   # a node added, changed or deleted meanwhile: never refused, it runs next
+            if not JOB["next"]:
+                JOB["next"] = True
+                threading.Thread(target=manual_wait, daemon=True).start()
+            return 200, {"ok": True, "mode": mode, "queued": True}
         return 409, {"ok": False, "error": "an update is already running"}
     logf = open(JOB_LOG, "w")
-    JOB.update(p=subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True),
+    JOB.update(p=subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True,
+                                  env=dict(os.environ, V2_WAIT="600") if mode == "manual" else None),   # another run may take the lock first
                mode=mode, sub=b.get("name", "") if mode == "sub" else "", t=int(time.time()), done=False, v0=core_ver(XRAY))
     logf.close()
     return 200, {"ok": True, "mode": mode}
@@ -1268,13 +1301,14 @@ def core_check(b):
 
 def job_status():
     p = JOB["p"]
-    running = lock_held() or bool(p and p.poll() is None)
+    busy = job_busy()
+    running = busy or JOB["next"]
     try:
         with open(JOB_LOG, encoding="utf-8", errors="replace") as f:
             log = f.read()[-3000:]
     except OSError:
         log = ""
-    if not running and p and not JOB["done"]:
+    if not busy and p and not JOB["done"]:
         JOB["done"] = True
         v = core_ver(XRAY)
         if JOB["mode"].startswith("core_") and (v != JOB["v0"] or "restoring" in log):   # xray was restarted: pin again now
@@ -2208,7 +2242,7 @@ def tunnel_edit(action, b):
     tid = str(b.get("id", ""))
     if not TUN_ID_RE.match(tid):
         return 400, {"ok": False, "error": "id: letters, digits, _ or -, up to 20"}
-    nodes_tags = {o["tag"] for o in load(S + "/nodes.json", [])}
+    nodes_tags = {o["tag"] for o in all_nodes()}
     with FILE_LOCK:
         ports, acc, cfg = load(E + "/ports.json", {}), load(E + "/listeners.json", {}), tunnels_cfg()
         if action == "manual":
@@ -2260,7 +2294,7 @@ def tunnel_edit(action, b):
             if new:
                 cur.setdefault("members", {"countries": [], "sources": [], "nodes": [], "exclude": []})
             if cur.get("line") == "both" and (not cur.get("manual") or cur.get("chain")
-                                               or any(o["tag"] == cur["manual"] and is_lan(o) for o in load(S + "/nodes.json", []))):
+                                               or any(o["tag"] == cur["manual"] and is_lan(o) for o in all_nodes())):
                 return 400, {"ok": False, "error": "a tunnel over both modems needs a chosen node, no chain and no LAN node"}
             if cur.get("manual"):
                 if cur["manual"] in (cur.get("members") or {}).get("exclude", []):

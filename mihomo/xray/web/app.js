@@ -1660,6 +1660,7 @@ function drawNodeTable() {
     h('td', { class: 'name' }, h('div', {}, h('div', {}, flagSvg(n.country), h('span', { class: 'cc', title: n.country ? cn(n.country) : 'کشور خروج هنوز بررسی نشده' }, n.country || '?'), ' ', n.name),
       (n.alt || []).length ? h('div', { class: 'tuns' }, h('span', { class: 'chip warn', title: 'Cloudflare: ' + cn(n.country) + '. ' + 'ip-api یا ip2location: ' + n.alt.map(cn).join('، ') + '. تونل کشوری اول گره‌های مطمئن را برمی‌دارد.' }, 'کشور نامطمئن: ' + ccAll(n))) : '',
       h('div', { class: 'mut small' }, n.source + ' · ' + n.proto + (n.net ? '/' + n.net : '') + (n.sec && n.sec !== 'none' ? '/' + n.sec : '')),
+      n.manual && !n.country_time && !Object.keys(n.exit).length ? h('div', { class: 'tuns' }, chip('هنوز بررسی نشده', 'warn')) : '',
       usedBy(n.tag).length ? h('div', { class: 'tuns' }, usedBy(n.tag).map((x) => chip(tunName(x) + (x.manual === n.tag ? ' ★' : ''), x.active && x.active.tag === n.tag ? 'ok' : ''))) : '')),   // tunnels it is a member of (★ manual pick, green = in use now)
     ...LINES.map((l) => h('td', {}, h('div', {}, h('div', {}, aliveChip(n, l)), testCell(n, l)))),   // live delay, then the last test
     h('td', {}, stabCell(n.tag, n.name)),
@@ -3174,18 +3175,20 @@ function setTheme(v) {
 }
 const manualJob = () => startJob('manual', {}, true);   // a manual node added, changed, renamed or deleted: no subscription is fetched, the page stays
 async function startJob(mode, extra, stay) {   // the tab that shows the job log: settings (core card) or subscriptions; stay = already there
-  if (!await act('/job/start', { mode, ...extra }, 'شروع شد')) return;
+  const j = await act('/job/start', { mode, ...extra });
+  if (!j) return;
+  toast(j.queued ? 'در نوبت بررسی؛ پس از کار جاری خودکار انجام می‌شود' : 'شروع شد');
   if (!stay) switchTab(mode.startsWith('core_') ? 'settings' : 'subs');
   pollJob();
 }
 let pollT;
 async function pollJob() {
   clearTimeout(pollT);
-  const was = !!(S.job && S.job.running);
+  const was = !!(S.job && S.job.running), t0 = S.job && S.job.started;
   try { S.job = await api('/job'); } catch (e) { return; }
   if (was && !S.job.running && S.job.mode === 'manual') toast(S.job.rc === 0 ? 'گره‌های دستی به کار گرفته شدند' : 'به کار گرفتن گره‌های دستی ناموفق بود؛ گزارش در صفحه اشتراک‌ها', S.job.rc !== 0);
   if (S.tab === 'settings' || S.tab === 'subs') render(); else renderTop();
-  if (S.job.running) pollT = setTimeout(pollJob, 2000);
+  if (S.job.running) { pollT = setTimeout(pollJob, 2000); if (was && S.job.started !== t0) refreshNodes(); }   // a waiting job began: the results of the one before are there
   else if (S.job.rc != null) { if (S.job.mode.startsWith('core_')) refreshCore(); else { refreshNodes(); refreshSubs(); refreshTunnels(); } }
 }
 
