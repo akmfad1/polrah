@@ -12,6 +12,15 @@ PolRah does not provide servers or subscriptions. You bring your own links. The 
 
 ![Dashboard with the network map](docs/dashboard.png)
 
+## What is new in 1.5
+- **Update the server with one click**: when a new version is out, the version window of the panel has an install button. The download goes
+  directly or through a tunnel, and program and settings are backed up first. If the new version does not come up healthy, the earlier
+  version and its settings come back by themselves.
+- A new icon.
+
+To get to 1.5, run the install command on the server once more; the button is for the versions after it. The router part has not changed
+since 1.4: if your router is on 1.4, skip the router step. How to update: [below](#update).
+
 ## What is new in 1.4
 - **The modem behind a node**: when a node is a proxy on another machine of your LAN, tell the nodes page which modem that machine uses.
   Before, the map and the percentages showed the modem on the LAN card of the server, which could be wrong; now they say "LAN" until you
@@ -19,8 +28,6 @@ PolRah does not provide servers or subscriptions. You bring your own links. The 
 - The uptime of a tunnel is shown only for modems on which it has nodes, no longer as 0% for the others.
 - A node added by hand is listed at once, also while another job is running; its check waits in line.
 - The router part now starts also when no domain is left in the kill switch. If you have a router, do the router step of the update too.
-
-How to update: [below](#update).
 
 ## What is new in 1.3
 **If you use version 1.2 or older with the router part, update as soon as you can.** Three security faults of the router part are fixed:
@@ -218,11 +225,12 @@ rm -rf /usr/share/nucpanel-v2ray /etc/mihomo /var/lib/mihomo
 
 ## Tested and not tested
 Tested: Debian 13 in a Proxmox container with two real modems and an OpenWrt router on x86-64. A new installation on Ubuntu 24.04 and the
-update from 1.2 on Debian 13, both with an OpenWrt router and one modem, in Docker containers.
+update from 1.2 on Debian 13, both with an OpenWrt router and one modem, in Docker containers. The update of the server from 1.3 and 1.4
+to 1.5 and the install button of the panel (a good version, and going back from a broken one) on Ubuntu 24.04 without a router.
 
 Not tested:
 
-- the update from 1.3 to 1.4 with the installer (the installer itself has not changed since 1.3)
+- a server that goes off or restarts in the middle of an update with the button (it does not go back by itself then: `v2ray-core panel-back`)
 - a full virtual machine, an arm64 router, and more than two modems
 - a new router with two modems, and a modem on a network card without any system configuration
 - a restart of router and server after the update, also with rules for devices
